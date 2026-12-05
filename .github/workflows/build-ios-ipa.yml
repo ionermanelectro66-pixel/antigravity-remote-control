@@ -1,0 +1,52 @@
+name: Build Unsigned iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-ipa:
+    name: Build Unsigned iOS IPA
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.47.7"
+          channel: "stable"
+          cache: true
+
+      - name: Install Flutter packages
+        working-directory: client
+        run: flutter pub get
+
+      - name: Install CocoaPods dependencies
+        run: cd client/ios && pod install --repo-update
+
+      - name: Build unsigned iOS app bundle
+        working-directory: client
+        run: flutter build ios --release --no-codesign
+
+      - name: Package Runner.app into unsigned IPA
+        run: |
+          if [ ! -d "client/build/ios/iphoneos/Runner.app" ]; then
+            echo "Error: client/build/ios/iphoneos/Runner.app does not exist." >&2
+            exit 1
+          fi
+          rm -rf Payload AntigravityRemote-unsigned.ipa
+          mkdir -p Payload
+          cp -R client/build/ios/iphoneos/Runner.app Payload/
+          zip -r -y AntigravityRemote-unsigned.ipa Payload
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AntigravityRemote-unsigned
+          path: AntigravityRemote-unsigned.ipa
+          retention-days: 30
+          if-no-files-found: error
