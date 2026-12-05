@@ -1,0 +1,24 @@
+# Python
+bridge/.venv/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+bridge/.bridge_token
+
+# Flutter / Dart
+client/.dart_tool/
+client/.packages
+client/build/
+client/ios/Pods/
+client/ios/.symlinks/
+client/ios/Flutter/ephemeral/
+client/windows/flutter/ephemeral/
+.flutter-plugins
+.flutter-plugins-dependencies
+
+# Superpowers / Scratch
+.superpowers/
+*.log
+.DS_Store
