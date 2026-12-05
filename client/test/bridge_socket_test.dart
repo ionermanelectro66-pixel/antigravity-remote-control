@@ -327,4 +327,53 @@ void main() {
     await socket.dispose();
     await peer.close();
   });
+
+  test('continues processing valid frames after malformed JSON and failing onReplayReset', () async {
+    late _FakeServerPeer peer;
+    final received = <ChatEventType>[];
+
+    final socket = BridgeSocket(
+      config: testConfig,
+      channelFactory: (uri, pingInterval) {
+        peer = _FakeServerPeer(uri, autoAuth: true)..listen();
+        return peer.clientChannel;
+      },
+      onReplayReset: (sessionId, oldestSeq, perms) {
+        throw StateError('transient reload error');
+      },
+      onEvent: (event) {
+        received.add(event.eventType);
+      },
+    );
+
+    await socket.connect();
+    socket.subscribe('acp:1', lastSeq: 1);
+
+    // 1. Malformed JSON should not poison _processingChain.
+    peer.controller.local.sink.add('not-json{{{');
+    // 2. Failing onReplayReset should not poison _processingChain.
+    peer.sendJson({
+      'v': 1,
+      'type': 'replay_reset',
+      'session_id': 'acp:1',
+      'oldest_seq': 10,
+      'pending_permissions': <dynamic>[],
+    });
+    // 3. Subsequent valid event must still be processed and advance lastSeq.
+    peer.sendJson({
+      'v': 1,
+      'seq': 11,
+      'session_id': 'acp:1',
+      'source': 'acp',
+      'type': 'stream_delta',
+      'data': {'text': 'recovered'},
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+
+    expect(received, [ChatEventType.streamDelta]);
+    expect(socket.lastSeqFor('acp:1'), 11);
+
+    await socket.dispose();
+    await peer.close();
+  });
 }

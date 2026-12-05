@@ -158,11 +158,11 @@ def _select_permission_option_id(
         kind_val = str(opt.get("kind", "")).lower()
         id_val = str(opt_id).lower()
         name_val = str(opt.get("name", "")).lower()
-        if any(
-            val.startswith(prefix) or prefix in val
+        if (any(
+            val.startswith(prefix)
             for val in (kind_val, id_val, name_val)
             for prefix in token_prefixes
-        ):
+        )):
             return str(opt_id)
 
     return None
@@ -271,7 +271,7 @@ class AcpWorker:
                 title=self._cwd.name or str(self._cwd),
                 cwd=str(self._cwd),
             )
-        except Exception:
+        except BaseException:
             await self.close()
             raise
 
@@ -820,12 +820,15 @@ class AcpSupervisor:
             if not inflight_future.done():
                 inflight_future.set_result(stored)
             return stored
-        except Exception as exc:
+        except BaseException as exc:
             self._registry.release_create_request(client_request_id)
             if worker is not None:
                 await worker.close()
             if not inflight_future.done():
-                inflight_future.set_exception(exc)
+                if isinstance(exc, asyncio.CancelledError):
+                    inflight_future.cancel()
+                else:
+                    inflight_future.set_exception(exc)
             raise
         finally:
             self._in_flight_creates.pop(client_request_id, None)

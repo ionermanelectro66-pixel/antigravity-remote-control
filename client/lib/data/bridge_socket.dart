@@ -112,44 +112,49 @@ class BridgeSocket {
     final channel = _channelFactory(config.wsUri, pingInterval);
     _channel = channel;
 
-    if (channel is WebSocketChannel) {
-      await channel.ready;
-    }
-
     final authCompleter = Completer<void>();
     _authCompleter = authCompleter;
 
-    _subscription = channel.stream.listen(
-      (raw) {
-        _processingChain = _processingChain.then((_) => _handleRawFrame(raw));
-      },
-      onError: (Object error, StackTrace stackTrace) {
-        if (!authCompleter.isCompleted) {
-          authCompleter.completeError(error, stackTrace);
-        }
-        _setPhase(ConnectionPhase.error);
-      },
-      onDone: () {
-        if (!authCompleter.isCompleted) {
-          authCompleter.completeError(
-            StateError('WebSocket closed before auth_ok'),
-          );
-        }
-        if (_phase == ConnectionPhase.connected ||
-            _phase == ConnectionPhase.authenticating) {
-          _setPhase(ConnectionPhase.disconnected);
-        }
-      },
-    );
-
-    _setPhase(ConnectionPhase.authenticating);
-    _sendRaw({
-      'v': AppConfig.protocolVersion,
-      'type': 'auth',
-      'token': config.token,
-    });
-
     try {
+      if (channel is WebSocketChannel) {
+        await channel.ready.timeout(authTimeout);
+      }
+
+      _subscription = channel.stream.listen(
+        (raw) {
+          _processingChain = _processingChain
+              .then((_) => _handleRawFrame(raw))
+              .catchError((Object _, StackTrace _) {
+                // Keep the sequential processing chain alive after malformed
+                // frames or callback failures.
+              });
+        },
+        onError: (Object error, StackTrace stackTrace) {
+          if (!authCompleter.isCompleted) {
+            authCompleter.completeError(error, stackTrace);
+          }
+          _setPhase(ConnectionPhase.error);
+        },
+        onDone: () {
+          if (!authCompleter.isCompleted) {
+            authCompleter.completeError(
+              StateError('WebSocket closed before auth_ok'),
+            );
+          }
+          if (_phase == ConnectionPhase.connected ||
+              _phase == ConnectionPhase.authenticating) {
+            _setPhase(ConnectionPhase.disconnected);
+          }
+        },
+      );
+
+      _setPhase(ConnectionPhase.authenticating);
+      _sendRaw({
+        'v': AppConfig.protocolVersion,
+        'type': 'auth',
+        'token': config.token,
+      });
+
       await authCompleter.future.timeout(authTimeout);
       _setPhase(ConnectionPhase.connected);
     } catch (e) {
@@ -248,13 +253,19 @@ class BridgeSocket {
       return;
     }
 
-    final decoded = jsonDecode(raw);
-    if (decoded is! Map) {
+    final WsEnvelope envelope;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) {
+        return;
+      }
+      envelope = WsEnvelope.fromJson(
+        decoded.map((k, v) => MapEntry(k.toString(), v)),
+      );
+    } catch (_) {
+      // Ignore malformed JSON/envelope frames without poisoning the stream.
       return;
     }
-    final envelope = WsEnvelope.fromJson(
-      decoded.map((k, v) => MapEntry(k.toString(), v)),
-    );
 
     if (envelope.eventType == ChatEventType.authOk) {
       final completer = _authCompleter;
@@ -269,11 +280,16 @@ class BridgeSocket {
       if (sid != null) {
         _lastSeqBySession[sid] = 0;
         if (onReplayReset != null) {
-          await onReplayReset!(
-            sid,
-            envelope.oldestSeq ?? 0,
-            envelope.pendingPermissions,
-          );
+          try {
+            await onReplayReset!(
+              sid,
+              envelope.oldestSeq ?? 0,
+              envelope.pendingPermissions,
+            );
+          } catch (_) {
+            // Do not poison subsequent frames if replay reload fails.
+            return;
+          }
         }
       }
     }
@@ -309,6 +325,7 @@ class BridgeSocket {
 
   Future<void> _teardownChannel() async {
     _authCompleter = null;
+    _processingChain = Future<void>.value();
     final sub = _subscription;
     _subscription = null;
     if (sub != null) {
