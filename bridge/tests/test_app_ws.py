@@ -194,6 +194,8 @@ def _make_test_env(
     config = BridgeConfig(
         allowed_workspaces=[allowed_dir],
         token_file=tmp_path / ".bridge_token",
+        devices_file=tmp_path / ".bridge_devices.json",
+        audit_log_file=tmp_path / ".bridge_audit.jsonl",
         ring_buffer_size=ring_buffer_size,
     )
     registry = SessionRegistry()

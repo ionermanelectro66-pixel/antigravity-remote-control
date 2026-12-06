@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from bridge.app import _client_ip_from_connection, create_app
-from bridge.auth import DeviceTokenStore, PairingCodeStore, SlidingWindowRateLimiter
+from bridge.auth import DeviceTokenStore, PairingCodeStore
 from bridge.config import BridgeConfig
 from bridge.models import PendingPermission
 from bridge.registry import SessionRegistry
@@ -42,7 +42,6 @@ def _make_v2_env(
     *,
     pairing_codes: PairingCodeStore | None = None,
     device_store: DeviceTokenStore | None = None,
-    rate_limiter: SlidingWindowRateLimiter | None = None,
 ) -> tuple[
     BridgeConfig,
     SessionRegistry,
@@ -608,3 +607,71 @@ def test_worker_permission_audit_and_default_create_app_stores(tmp_path: Path) -
     assert perm_events[0]["request_id"] == "perm-worker-1"
     assert perm_events[0]["tool_name"] == "edit_file"
     assert perm_events[0]["decision"] == "approve"
+
+
+def test_revoked_ws_rejects_buffered_command_frames(tmp_path: Path) -> None:
+    config, registry, ring_buffer, ws_hub, codes, devices, master_token = _make_v2_env(tmp_path)
+    app = create_app(
+        config,
+        token=master_token,
+        registry=registry,
+        ring_buffer=ring_buffer,
+        ws_hub=ws_hub,
+        supervisor=_StubSupervisor(),
+        desktop_hub=_StubDesktopHub(),
+        pairing_codes=codes,
+        device_store=devices,
+    )
+    session = registry.upsert_session(
+        source="acp",
+        native_id="s-rev-buf",
+        state="awaiting_permission",
+    )
+    registry.register_permission(
+        session.session_id,
+        PendingPermission(
+            request_id="perm-buf-1",
+            call_id="call-buf-1",
+            tool_name="run_command",
+            description="Run command",
+            args={"cmd": "echo hi"},
+        ),
+    )
+    code, _ = codes.issue(ttl_s=300)
+
+    with TestClient(app) as client:
+        paired = client.post(
+            "/v1/pair",
+            json={"code": code, "device_name": "Buffered Frame iPad", "platform": "ipados"},
+        ).json()
+        dev_id = paired["device_id"]
+
+        with client.websocket_connect("/v1/ws") as ws:
+            ws.send_json({"v": 1, "type": "auth", "token": paired["token"]})
+            assert ws.receive_json()["device_id"] == dev_id
+
+            # Revoke directly at store level before sending another frame
+            assert devices.revoke_device(dev_id) is True
+            ws.send_json(
+                {
+                    "v": 1,
+                    "type": "permission_response",
+                    "client_msg_id": "ws-buf-approve",
+                    "session_id": session.session_id,
+                    "data": {"request_id": "perm-buf-1", "decision": "approve"},
+                }
+            )
+            with pytest.raises(WebSocketDisconnect) as exc_info:
+                ws.receive_json()
+            assert exc_info.value.code == 1008
+
+    # Permission must still be pending and no permission_decision audit entry written
+    latest_session = registry.get_session(session.session_id)
+    assert latest_session is not None
+    assert len(latest_session.pending_permissions) == 1
+    perm_events = [
+        ev
+        for ev in _read_audit_events(config.audit_log_file)
+        if ev.get("event") == "permission_decision"
+    ]
+    assert perm_events == []

@@ -441,7 +441,8 @@ def create_app(
                     "client_ip": _client_ip_from_connection(request),
                 },
             )
-        for ws in list(active_device_sockets.get(device_id, ())):
+        for ws in active_device_sockets.pop(device_id, set()):
+            hub.unregister(ws)
             with contextlib.suppress(Exception):
                 await ws.close(code=status.WS_1008_POLICY_VIOLATION)
         return DeviceRevokeResponse(device_id=device_id, revoked=True)
@@ -660,6 +661,11 @@ def create_app(
                 await ws.close(code=status.WS_1008_POLICY_VIOLATION)
             return
 
+        def _is_ws_subject_active() -> bool:
+            if auth_subject == "master":
+                return True
+            return devices.verify_device_token(auth_msg.token) == auth_subject
+
         hub.register(ws)
         active_device_sockets.setdefault(auth_subject, set()).add(ws)
         try:
@@ -670,7 +676,15 @@ def create_app(
             await ws.send_json(auth_ok.model_dump(mode="json", exclude_none=True))
 
             while True:
+                if not _is_ws_subject_active():
+                    with contextlib.suppress(Exception):
+                        await ws.close(code=status.WS_1008_POLICY_VIOLATION)
+                    break
                 raw_msg = await ws.receive_text()
+                if not _is_ws_subject_active():
+                    with contextlib.suppress(Exception):
+                        await ws.close(code=status.WS_1008_POLICY_VIOLATION)
+                    break
                 try:
                     payload = json.loads(raw_msg)
                     if not isinstance(payload, dict):
