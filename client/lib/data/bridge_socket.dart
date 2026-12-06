@@ -38,7 +38,9 @@ class BridgeSocket {
     this.onEvent,
     this.onReplayReset,
     this.onPhaseChanged,
-  }) : _channelFactory = channelFactory ?? _defaultChannelFactory;
+    this.onEpochChanged,
+  })  : _channelFactory = channelFactory ?? _defaultChannelFactory,
+        _lastEpoch = _normalizeEpoch(config.lastEpoch);
 
   final PairingConfig config;
   final WsChannelFactory _channelFactory;
@@ -47,6 +49,12 @@ class BridgeSocket {
   final WsEventHandler? onEvent;
   final ReplayResetHandler? onReplayReset;
   final void Function(ConnectionPhase phase)? onPhaseChanged;
+  final void Function(String epoch)? onEpochChanged;
+
+  static String? _normalizeEpoch(String? epoch) {
+    final trimmed = epoch?.trim();
+    return (trimmed == null || trimmed.isEmpty) ? null : trimmed;
+  }
 
   static StreamChannel<dynamic> _defaultChannelFactory(
     Uri uri,
@@ -59,6 +67,8 @@ class BridgeSocket {
       StreamController<ConnectionPhase>.broadcast();
   final StreamController<WsEnvelope> _eventsController =
       StreamController<WsEnvelope>.broadcast(sync: true);
+  final StreamController<String> _epochController =
+      StreamController<String>.broadcast(sync: true);
 
   final Map<String, int> _lastSeqBySession = <String, int>{};
 
@@ -66,6 +76,7 @@ class BridgeSocket {
   StreamSubscription<dynamic>? _subscription;
   Completer<void>? _authCompleter;
   ConnectionPhase _phase = ConnectionPhase.disconnected;
+  String? _lastEpoch;
   String? _activeSessionId;
   bool _hasSubscription = false;
   bool _disposed = false;
@@ -75,14 +86,28 @@ class BridgeSocket {
   /// Current connection lifecycle phase.
   ConnectionPhase get phase => _phase;
 
+  /// Latest server boot `epoch` observed via `config.lastEpoch` or `auth_ok`.
+  String? get currentEpoch => _lastEpoch;
+
+  /// Whether a session (or global sync) subscription has been established.
+  bool get hasSubscription => _hasSubscription;
+
   /// Stream of connection phase transitions.
   Stream<ConnectionPhase> get phases => _phaseController.stream;
 
   /// Broadcast stream of decoded [WsEnvelope] messages (excluding `auth_ok`).
   Stream<WsEnvelope> get events => _eventsController.stream;
 
+  /// Broadcast stream emitted when `auth_ok` reports a changed server `epoch`.
+  Stream<String> get epochChanges => _epochController.stream;
+
   /// Returns the latest acknowledged `seq` for [sessionId], or `0` if none.
   int lastSeqFor(String sessionId) => _lastSeqBySession[sessionId] ?? 0;
+
+  /// Clears all tracked per-session `last_seq` cursors (used on server epoch change).
+  void resetAllSeq() {
+    _lastSeqBySession.clear();
+  }
 
   void _setPhase(ConnectionPhase next) {
     if (_phase == next || _disposed) {
@@ -109,13 +134,14 @@ class BridgeSocket {
     await _teardownChannel();
 
     _setPhase(ConnectionPhase.connecting);
-    final channel = _channelFactory(config.wsUri, pingInterval);
-    _channel = channel;
-
-    final authCompleter = Completer<void>();
-    _authCompleter = authCompleter;
 
     try {
+      final channel = _channelFactory(config.wsUri, pingInterval);
+      _channel = channel;
+
+      final authCompleter = Completer<void>();
+      _authCompleter = authCompleter;
+
       if (channel is WebSocketChannel) {
         await channel.ready.timeout(authTimeout);
       }
@@ -253,24 +279,59 @@ class BridgeSocket {
       return;
     }
 
+    final Map<String, dynamic> rawMap;
     final WsEnvelope envelope;
     try {
       final decoded = jsonDecode(raw);
       if (decoded is! Map) {
         return;
       }
-      envelope = WsEnvelope.fromJson(
-        decoded.map((k, v) => MapEntry(k.toString(), v)),
-      );
+      rawMap = decoded.map((k, v) => MapEntry(k.toString(), v));
+      envelope = WsEnvelope.fromJson(rawMap);
     } catch (_) {
       // Ignore malformed JSON/envelope frames without poisoning the stream.
       return;
     }
 
     if (envelope.eventType == ChatEventType.authOk) {
+      final rawEpoch = rawMap['epoch'];
+      final incomingEpoch = rawEpoch is String ? rawEpoch.trim() : '';
+      if (incomingEpoch.isNotEmpty) {
+        final previousEpoch = _lastEpoch;
+        _lastEpoch = incomingEpoch;
+        if (previousEpoch != null && previousEpoch != incomingEpoch) {
+          resetAllSeq();
+          try {
+            onEpochChanged?.call(incomingEpoch);
+          } catch (_) {
+            // Keep auth completion alive even if epoch callback fails.
+          }
+          try {
+            if (!_epochController.isClosed) {
+              _epochController.add(incomingEpoch);
+            }
+          } catch (_) {
+            // Keep auth completion alive if stream listener throws.
+          }
+        }
+      }
       final completer = _authCompleter;
       if (completer != null && !completer.isCompleted) {
         completer.complete();
+      }
+      return;
+    }
+
+    if (envelope.type == 'ping') {
+      if (!_disposed && _channel != null) {
+        try {
+          _sendRaw({
+            'v': AppConfig.protocolVersion,
+            'type': 'pong',
+          });
+        } catch (_) {
+          // Ignore sink write errors if the socket is closing.
+        }
       }
       return;
     }
@@ -350,5 +411,6 @@ class BridgeSocket {
     await _teardownChannel();
     await _phaseController.close();
     await _eventsController.close();
+    await _epochController.close();
   }
 }
