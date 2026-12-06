@@ -121,8 +121,52 @@ class HealthResponse(BaseModel):
     """Response body for GET /health."""
 
     status: Literal["ok"] = "ok"
+    version: str = "2.0.0"
+    epoch: str = ""
+    uptime_s: float = 0.0
     acp_available: bool
     desktop_hub_available: bool
+
+
+class PairExchangeRequest(BaseModel):
+    """Request body for POST /v1/pair."""
+
+    code: str
+    device_name: str = "Unnamed Device"
+    platform: str = "unknown"
+
+
+class PairExchangeResponse(BaseModel):
+    """Response body for POST /v1/pair."""
+
+    device_id: str
+    token: str
+    expires_at: datetime | None = None
+    scopes: list[str] = Field(default_factory=lambda: ["read", "exec", "approve"])
+
+
+class DeviceRecordView(BaseModel):
+    """Public metadata view of a paired client device (excludes token hashes)."""
+
+    device_id: str
+    device_name: str
+    platform: str
+    created_at: datetime
+    revoked: bool = False
+    revoked_at: datetime | None = None
+
+
+class DevicesListResponse(BaseModel):
+    """Response body for GET /v1/devices."""
+
+    devices: list[DeviceRecordView]
+
+
+class DeviceRevokeResponse(BaseModel):
+    """Response body for POST /v1/devices/{device_id}/revoke."""
+
+    device_id: str
+    revoked: bool
 
 
 class WsAuthMessage(BaseModel):
@@ -138,6 +182,8 @@ class WsAuthOkMessage(BaseModel):
 
     v: int = 1
     type: Literal["auth_ok"] = "auth_ok"
+    epoch: str = ""
+    device_id: str | None = None
 
 
 class WsSubscribeMessage(BaseModel):

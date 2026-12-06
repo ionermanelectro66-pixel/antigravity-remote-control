@@ -4,18 +4,25 @@ import asyncio
 import contextlib
 import json
 import shutil
+import time
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Response, WebSocket, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, WebSocket, status
 from pydantic import ValidationError
 from starlette.websockets import WebSocketDisconnect
 
 from bridge.acp_worker import AcpError, AcpSupervisor
 from bridge.auth import (
+    DeviceTokenStore,
+    PairingCodeStore,
+    SlidingWindowRateLimiter,
     WorkspaceForbiddenError,
+    append_audit_event,
     load_or_create_token,
     validate_workspace_path,
     verify_token,
@@ -26,7 +33,12 @@ from bridge.models import (
     CreateAcpSessionRequest,
     CreateAcpSessionResponse,
     DesktopSyncResponse,
+    DeviceRecordView,
+    DeviceRevokeResponse,
+    DevicesListResponse,
     HealthResponse,
+    PairExchangeRequest,
+    PairExchangeResponse,
     PermissionDecisionRequest,
     PermissionDecisionResponse,
     PromptRequest,
@@ -165,10 +177,19 @@ async def _resolve_permission_action(
     ring_buffer: EventRingBuffer,
     supervisor: AcpSupervisor | Any,
     ws_hub: WsHub,
+    audit_file: Path | None = None,
+    device_id: str = "master",
 ) -> None:
-    if registry.get_session(session_id) is None:
+    session = registry.get_session(session_id)
+    if session is None:
         raise SessionNotFoundError(f"Unknown session: {session_id}")
 
+    pending_perm = next(
+        (perm for perm in session.pending_permissions if perm.request_id == request_id),
+        None,
+    )
+
+    resolved_tool_name: str | None = None
     worker = supervisor.get_worker(session_id)
     if worker is not None:
         await worker.respond_permission(
@@ -176,28 +197,49 @@ async def _resolve_permission_action(
             decision,
             client_request_id=client_request_id,
         )
-        return
-
-    changed, _ = registry.resolve_permission(
-        session_id,
-        request_id,
-        decision,
-        client_request_id,
-    )
-    if changed:
-        session = registry.get_session(session_id)
-        source = session.source if session is not None else "acp"
-        env = ring_buffer.append(
+        if pending_perm is not None:
+            resolved_tool_name = pending_perm.tool_name
+    else:
+        changed, resolved_perm = registry.resolve_permission(
             session_id,
-            source,
-            "permission_response",
+            request_id,
+            decision,
+            client_request_id,
+        )
+        if changed:
+            resolved_tool_name = resolved_perm.tool_name
+            updated_session = registry.get_session(session_id)
+            source = updated_session.source if updated_session is not None else "acp"
+            env = ring_buffer.append(
+                session_id,
+                source,
+                "permission_response",
+                {
+                    "request_id": request_id,
+                    "decision": decision,
+                    "status": "resolved",
+                },
+            )
+            await ws_hub.broadcast_session_event(env)
+
+    if resolved_tool_name is not None and audit_file is not None:
+        append_audit_event(
+            audit_file,
             {
+                "event": "permission_decision",
+                "device_id": device_id,
+                "session_id": session_id,
                 "request_id": request_id,
+                "tool_name": resolved_tool_name,
                 "decision": decision,
-                "status": "resolved",
             },
         )
-        await ws_hub.broadcast_session_event(env)
+
+
+def _client_ip_from_connection(conn: Request | WebSocket) -> str:
+    if conn.client and conn.client.host:
+        return conn.client.host
+    return "unknown"
 
 
 def create_app(
@@ -209,6 +251,9 @@ def create_app(
     supervisor: AcpSupervisor | Any | None = None,
     desktop_hub: DesktopHubClient | Any | None = None,
     ws_hub: WsHub | None = None,
+    pairing_codes: PairingCodeStore | None = None,
+    device_store: DeviceTokenStore | None = None,
+    rate_limiter: SlidingWindowRateLimiter | None = None,
     auth_timeout_s: float = 5.0,
     desktop_sync_interval_s: float = 3.0,
 ) -> FastAPI:
@@ -223,6 +268,13 @@ def create_app(
     )
     hub = ws_hub if ws_hub is not None else WsHub()
     d_hub = desktop_hub if desktop_hub is not None else DesktopHubClient()
+    codes = pairing_codes if pairing_codes is not None else PairingCodeStore()
+    devices = device_store if device_store is not None else DeviceTokenStore(cfg.devices_file)
+    limiter = (
+        rate_limiter
+        if rate_limiter is not None
+        else SlidingWindowRateLimiter(max_failures=10, window_s=60.0)
+    )
     sup = (
         supervisor
         if supervisor is not None
@@ -233,7 +285,10 @@ def create_app(
             on_event=hub.broadcast_session_event,
         )
     )
+    epoch = uuid.uuid4().hex[:12]
+    started_at = time.monotonic()
     background_tasks: set[asyncio.Task[None]] = set()
+    active_device_sockets: dict[str, set[WebSocket]] = {}
 
     def _spawn_background(coro: Any) -> None:
         task = asyncio.create_task(coro)
@@ -267,17 +322,37 @@ def create_app(
             background_tasks.clear()
             await sup.shutdown_all()
 
-    app = FastAPI(title="Antigravity Remote Control Bridge", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="Antigravity Remote Control Bridge", version="2.0.0", lifespan=lifespan)
     app.state.config = cfg
     app.state.registry = reg
     app.state.ring_buffer = buf
     app.state.ws_hub = hub
     app.state.desktop_hub = d_hub
     app.state.supervisor = sup
+    app.state.pairing_codes = codes
+    app.state.device_store = devices
+    app.state.rate_limiter = limiter
+    app.state.epoch = epoch
+    app.state.started_at = started_at
+
+    def verify_request_token(provided: str) -> str | None:
+        candidate = provided.strip()
+        if not candidate:
+            return None
+        if verify_token(candidate, expected_token):
+            return "master"
+        return devices.verify_device_token(candidate)
 
     def require_bearer_auth(
+        request: Request,
         authorization: str | None = Header(default=None, alias="Authorization"),
-    ) -> None:
+    ) -> str:
+        client_ip = _client_ip_from_connection(request)
+        if not limiter.allow(client_ip):
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many failed authentication attempts. Try again later.",
+            )
         if not authorization:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -285,20 +360,91 @@ def create_app(
                 headers={"WWW-Authenticate": "Bearer"},
             )
         scheme, _, provided = authorization.partition(" ")
-        if scheme.lower() != "bearer" or not verify_token(provided.strip(), expected_token):
+        subject = verify_request_token(provided) if scheme.lower() == "bearer" else None
+        if subject is None:
+            limiter.record_failure(client_ip)
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid Bearer token.",
                 headers={"WWW-Authenticate": "Bearer"},
             )
+        return subject
 
     @app.get("/health", response_model=HealthResponse)
     async def health() -> HealthResponse:
         return HealthResponse(
             status="ok",
+            version="2.0.0",
+            epoch=epoch,
+            uptime_s=round(max(0.0, time.monotonic() - started_at), 3),
             acp_available=shutil.which(cfg.agy_binary) is not None,
             desktop_hub_available=bool(d_hub.is_available()),
         )
+
+    @app.post("/v1/pair", response_model=PairExchangeResponse)
+    async def pair_device(request: Request, body: PairExchangeRequest) -> PairExchangeResponse:
+        client_ip = _client_ip_from_connection(request)
+        if not limiter.allow(client_ip):
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many failed pairing attempts. Try again later.",
+            )
+        if not codes.consume(body.code):
+            limiter.record_failure(client_ip)
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or expired pairing code.",
+            )
+        device_id, device_token = devices.issue_device(body.device_name, body.platform)
+        append_audit_event(
+            cfg.audit_log_file,
+            {
+                "event": "pairing_exchange",
+                "device_id": device_id,
+                "device_name": body.device_name.strip() or "Unnamed Device",
+                "platform": body.platform.strip() or "unknown",
+                "client_ip": client_ip,
+            },
+        )
+        return PairExchangeResponse(device_id=device_id, token=device_token)
+
+    @app.get(
+        "/v1/devices",
+        response_model=DevicesListResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def list_devices() -> DevicesListResponse:
+        return DevicesListResponse(
+            devices=[DeviceRecordView(**item) for item in devices.list_devices()]
+        )
+
+    @app.post("/v1/devices/{device_id}/revoke", response_model=DeviceRevokeResponse)
+    async def revoke_device(
+        device_id: str,
+        request: Request,
+        actor_id: str = Depends(require_bearer_auth),
+    ) -> DeviceRevokeResponse:
+        known = any(item["device_id"] == device_id for item in devices.list_devices())
+        if not known:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Device not found: {device_id}",
+            )
+        revoked = devices.revoke_device(device_id)
+        if revoked:
+            append_audit_event(
+                cfg.audit_log_file,
+                {
+                    "event": "device_revoked",
+                    "device_id": device_id,
+                    "revoked_by": actor_id,
+                    "client_ip": _client_ip_from_connection(request),
+                },
+            )
+        for ws in list(active_device_sockets.get(device_id, ())):
+            with contextlib.suppress(Exception):
+                await ws.close(code=status.WS_1008_POLICY_VIOLATION)
+        return DeviceRevokeResponse(device_id=device_id, revoked=True)
 
     @app.get(
         "/v1/workspaces",
@@ -400,12 +546,12 @@ def create_app(
     @app.post(
         "/v1/sessions/{session_id}/permissions/{request_id}",
         response_model=PermissionDecisionResponse,
-        dependencies=[Depends(require_bearer_auth)],
     )
     async def resolve_permission(
         session_id: str,
         request_id: str,
         body: PermissionDecisionRequest,
+        actor_id: str = Depends(require_bearer_auth),
     ) -> PermissionDecisionResponse:
         try:
             await _resolve_permission_action(
@@ -417,6 +563,8 @@ def create_app(
                 ring_buffer=buf,
                 supervisor=sup,
                 ws_hub=hub,
+                audit_file=cfg.audit_log_file,
+                device_id=actor_id,
             )
         except (SessionNotFoundError, PermissionNotFoundError) as exc:
             raise HTTPException(
@@ -488,7 +636,12 @@ def create_app(
 
     @app.websocket("/v1/ws")
     async def websocket_endpoint(ws: WebSocket) -> None:
+        client_ip = _client_ip_from_connection(ws)
         await ws.accept()
+        if not limiter.allow(client_ip):
+            with contextlib.suppress(Exception):
+                await ws.close(code=status.WS_1008_POLICY_VIOLATION)
+            return
 
         # First-frame Bearer auth only; query params are intentionally ignored.
         try:
@@ -500,14 +653,21 @@ def create_app(
                 await ws.close(code=status.WS_1008_POLICY_VIOLATION)
             return
 
-        if auth_msg.v != 1 or not verify_token(auth_msg.token, expected_token):
+        auth_subject = verify_request_token(auth_msg.token) if auth_msg.v == 1 else None
+        if auth_subject is None:
+            limiter.record_failure(client_ip)
             with contextlib.suppress(Exception):
                 await ws.close(code=status.WS_1008_POLICY_VIOLATION)
             return
 
         hub.register(ws)
+        active_device_sockets.setdefault(auth_subject, set()).add(ws)
         try:
-            await ws.send_json(WsAuthOkMessage().model_dump(mode="json"))
+            auth_ok = WsAuthOkMessage(
+                epoch=epoch,
+                device_id=None if auth_subject == "master" else auth_subject,
+            )
+            await ws.send_json(auth_ok.model_dump(mode="json", exclude_none=True))
 
             while True:
                 raw_msg = await ws.receive_text()
@@ -524,7 +684,7 @@ def create_app(
                         cmd = WsClientCommand.model_validate(payload)
                         if not hub.check_and_record_msg_id(cmd.client_msg_id):
                             continue
-                        await _handle_ws_command(cmd, ws)
+                        await _handle_ws_command(cmd, ws, auth_subject=auth_subject)
                     else:
                         raise ValueError(f"Unsupported message type: {msg_type!r}")
                 except (ValueError, ValidationError) as exc:
@@ -544,9 +704,19 @@ def create_app(
         except WebSocketDisconnect:
             pass
         finally:
+            sockets = active_device_sockets.get(auth_subject)
+            if sockets is not None:
+                sockets.discard(ws)
+                if not sockets:
+                    active_device_sockets.pop(auth_subject, None)
             hub.unregister(ws)
 
-    async def _handle_ws_command(cmd: WsClientCommand, ws: WebSocket) -> None:
+    async def _handle_ws_command(
+        cmd: WsClientCommand,
+        ws: WebSocket,
+        *,
+        auth_subject: str = "master",
+    ) -> None:
         session = reg.get_session(cmd.session_id)
         if session is None:
             await _send_ws_error(
@@ -610,6 +780,8 @@ def create_app(
                     ring_buffer=buf,
                     supervisor=sup,
                     ws_hub=hub,
+                    audit_file=cfg.audit_log_file,
+                    device_id=auth_subject,
                 )
             except (
                 SessionNotFoundError,
