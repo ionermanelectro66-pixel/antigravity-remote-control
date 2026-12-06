@@ -1,7 +1,10 @@
+import 'dart:convert';
+
 import 'package:antigravity_remote_client/app/app.dart';
 import 'package:antigravity_remote_client/domain/models.dart';
 import 'package:antigravity_remote_client/features/chat/chat_pane.dart';
 import 'package:antigravity_remote_client/features/chat/permission_gate_card.dart';
+import 'package:antigravity_remote_client/features/pairing/pairing_screen.dart';
 import 'package:antigravity_remote_client/features/sessions/sessions_panel.dart';
 import 'package:antigravity_remote_client/shared/apple_motion.dart';
 import 'package:antigravity_remote_client/shared/apple_theme.dart';
@@ -12,10 +15,25 @@ import 'package:flutter/material.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 
 class _NullPairingNotifier extends PairingConfigNotifier {
   @override
   Future<PairingConfig?> build() async => null;
+}
+
+class _RecordingPairingNotifier extends PairingConfigNotifier {
+  final List<PairingConfig> pairedConfigs = [];
+
+  @override
+  Future<PairingConfig?> build() async => null;
+
+  @override
+  Future<void> pair(PairingConfig config) async {
+    pairedConfigs.add(config);
+    state = AsyncData(config);
+  }
 }
 
 class _FixedSessionsNotifier extends SessionsNotifier {
@@ -828,5 +846,259 @@ void main() {
       expect(find.text('Approve'), findsOneWidget);
       _expectNoBlueOrIndigo(tester);
     });
+  });
+
+  group('PairingScreen iOS 16 Dark & v2 TLS', () {
+    testWidgets(
+      'renders iOS 16 dark inset grouped sections, TLS auto-toggle, manual override, Test Connection, and submits useTls',
+      (tester) async {
+        final notifier = _RecordingPairingNotifier();
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              pairingConfigProvider.overrideWith(() => notifier),
+            ],
+            child: MaterialApp(
+              theme: AppleTheme.dark(),
+              home: const PairingScreen(),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Pure OLED black canvas & zero blue/indigo.
+        final scaffold = tester.widget<Scaffold>(find.byType(Scaffold));
+        expect(
+          scaffold.backgroundColor ?? AppleTheme.dark().scaffoldBackgroundColor,
+          AppleDarkColors.systemBackground,
+        );
+
+        // Uppercase iOS 16 section headers.
+        for (final header in ['BRIDGE ADDRESS', 'TRANSPORT & SECURITY']) {
+          final headerFinder = find.text(header);
+          expect(headerFinder, findsOneWidget);
+          final headerText = tester.widget<Text>(headerFinder);
+          expect(headerText.style?.fontSize, 13);
+          expect(headerText.style?.color, AppleDarkColors.secondaryLabel);
+        }
+
+        // #1C1C1E inset grouped containers with 10dp radius.
+        final groupedContainers = tester.widgetList<Container>(
+          find.byWidgetPredicate((w) {
+            if (w is Container && w.decoration is BoxDecoration) {
+              final box = w.decoration! as BoxDecoration;
+              return box.color == AppleDarkColors.secondarySystemBackground &&
+                  box.borderRadius == BorderRadius.circular(10);
+            }
+            return false;
+          }),
+        );
+        expect(groupedContainers.length, greaterThanOrEqualTo(2));
+
+        // 0.5dp #38383A hairline dividers inside grouped rows.
+        expect(
+          find.byWidgetPredicate(
+            (w) =>
+                w is Container &&
+                w.color == AppleDarkColors.separator &&
+                w.constraints?.maxHeight == 0.5,
+          ),
+          findsWidgets,
+        );
+
+        // TLS switch present, activeTrackColor = AppleDarkColors.systemGreen, starts false.
+        expect(find.text('Use HTTPS / WSS (TLS)'), findsOneWidget);
+        Switch tlsSwitch() => tester.widget<Switch>(find.byType(Switch));
+        expect(tlsSwitch().value, isFalse);
+        expect(tlsSwitch().activeTrackColor, AppleDarkColors.systemGreen);
+
+        // Test Connection button present.
+        expect(find.widgetWithText(OutlinedButton, 'Test Connection'), findsOneWidget);
+
+        // Primary CTA: ivory Connect to Bridge (#F2F2F7 / #000000).
+        final connectButton = tester.widget<FilledButton>(
+          find.widgetWithText(FilledButton, 'Connect to Bridge'),
+        );
+        expect(
+          connectButton.style?.backgroundColor?.resolve({}),
+          AppleDarkColors.accent,
+        );
+        expect(
+          connectButton.style?.foregroundColor?.resolve({}),
+          AppleDarkColors.onAccent,
+        );
+
+        // Auto-toggles true when entering a *.ts.net host.
+        final hostField = find.widgetWithText(TextFormField, 'Bridge Host / IP');
+        final portField = find.widgetWithText(TextFormField, 'Port');
+        final tokenField = find.widgetWithText(TextFormField, 'Bearer Token');
+
+        await tester.enterText(hostField, 'my-pc.tailnet.ts.net');
+        await tester.pump();
+        expect(tlsSwitch().value, isTrue);
+
+        // Reverts to false when changing back to LAN IP & port 8787 before manual override.
+        await tester.enterText(hostField, '192.168.1.50');
+        await tester.pump();
+        expect(tlsSwitch().value, isFalse);
+
+        // Auto-toggles true when entering port 443.
+        await tester.enterText(portField, '443');
+        await tester.pump();
+        expect(tlsSwitch().value, isTrue);
+
+        // Manual override OFF sticks even when editing host/port again.
+        await tester.tap(find.byType(Switch));
+        await tester.pump();
+        expect(tlsSwitch().value, isFalse);
+
+        await tester.enterText(hostField, 'other-pc.tailnet.ts.net');
+        await tester.pump();
+        expect(tlsSwitch().value, isFalse);
+
+        // Manually toggle TLS back ON and submit manual form -> PairingConfig.useTls == true.
+        await tester.tap(find.byType(Switch));
+        await tester.pump();
+        expect(tlsSwitch().value, isTrue);
+
+        await tester.enterText(tokenField, 'secret-token');
+        await tester.pump();
+        await tester.ensureVisible(find.widgetWithText(FilledButton, 'Connect to Bridge'));
+        await tester.tap(find.widgetWithText(FilledButton, 'Connect to Bridge'));
+        await tester.pumpAndSettle();
+
+        expect(notifier.pairedConfigs, hasLength(1));
+        expect(notifier.pairedConfigs.single.host, 'other-pc.tailnet.ts.net');
+        expect(notifier.pairedConfigs.single.port, 443);
+        expect(notifier.pairedConfigs.single.token, 'secret-token');
+        expect(notifier.pairedConfigs.single.useTls, isTrue);
+
+        _expectNoBlueOrIndigo(tester);
+      },
+    );
+
+    testWidgets(
+      'Test Connection probes /health over HTTPS/HTTP and displays success or error banner',
+      (tester) async {
+        final requestedUris = <Uri>[];
+        var shouldFail = false;
+        final mockClient = MockClient((request) async {
+          requestedUris.add(request.url);
+          if (shouldFail) {
+            return http.Response('{"detail":"bridge unavailable"}', 503);
+          }
+          return http.Response(
+            jsonEncode({
+              'status': 'ok',
+              'version': '2.0.0',
+              'epoch': 'ep-42',
+              'acp_available': true,
+              'desktop_hub_available': false,
+            }),
+            200,
+          );
+        });
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              pairingConfigProvider.overrideWith(() => _NullPairingNotifier()),
+            ],
+            child: MaterialApp(
+              theme: AppleTheme.dark(),
+              home: PairingScreen(httpClient: mockClient),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.enterText(
+          find.widgetWithText(TextFormField, 'Bridge Host / IP'),
+          'my-pc.tailnet.ts.net',
+        );
+        await tester.pump();
+
+        await tester.ensureVisible(
+          find.widgetWithText(OutlinedButton, 'Test Connection'),
+        );
+        await tester.tap(find.widgetWithText(OutlinedButton, 'Test Connection'));
+        await tester.pumpAndSettle();
+
+        expect(requestedUris, hasLength(1));
+        expect(
+          requestedUris.single.toString(),
+          'https://my-pc.tailnet.ts.net:8787/health',
+        );
+        expect(find.text('Connected — v2.0.0, epoch ep-42'), findsOneWidget);
+
+        shouldFail = true;
+        await tester.tap(find.widgetWithText(OutlinedButton, 'Test Connection'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Connected — v2.0.0, epoch ep-42'), findsNothing);
+        expect(find.textContaining('Bridge error 503'), findsOneWidget);
+        _expectNoBlueOrIndigo(tester);
+      },
+    );
+
+    testWidgets(
+      'QR pairing handler delegates v2 URI to pairFromUri and surfaces exchange errors',
+      (tester) async {
+        final notifier = _RecordingPairingNotifier();
+        var rejectCode = false;
+        final mockClient = MockClient((request) async {
+          expect(request.url.toString(), 'https://my-pc.tailnet.ts.net:8787/v1/pair');
+          if (rejectCode) {
+            return http.Response('{"detail":"Invalid or expired pairing code"}', 401);
+          }
+          return http.Response(
+            jsonEncode({
+              'device_id': 'dev-1',
+              'token': 'dev-tok-123',
+              'device_name': 'iPad',
+            }),
+            200,
+          );
+        });
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              pairingConfigProvider.overrideWith(() => notifier),
+            ],
+            child: MaterialApp(
+              theme: AppleTheme.dark(),
+              home: PairingScreen(httpClient: mockClient),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final state = tester.state<PairingScreenState>(find.byType(PairingScreen));
+        await state.handlePairingUri(
+          'antigravity-rc://pair?v=2&host=my-pc.tailnet.ts.net&port=8787&tls=1&code=one-time-code',
+        );
+        await tester.pumpAndSettle();
+
+        expect(notifier.pairedConfigs, hasLength(1));
+        expect(notifier.pairedConfigs.single.host, 'my-pc.tailnet.ts.net');
+        expect(notifier.pairedConfigs.single.port, 8787);
+        expect(notifier.pairedConfigs.single.useTls, isTrue);
+        expect(notifier.pairedConfigs.single.token, 'dev-tok-123');
+        expect(notifier.pairedConfigs.single.deviceId, 'dev-1');
+
+        rejectCode = true;
+        await state.handlePairingUri(
+          'antigravity-rc://pair?v=2&host=my-pc.tailnet.ts.net&port=8787&tls=1&code=expired-code',
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          find.textContaining('Pairing code was rejected or expired'),
+          findsOneWidget,
+        );
+      },
+    );
   });
 }
