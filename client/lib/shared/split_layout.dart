@@ -1,11 +1,12 @@
 import 'package:flutter/material.dart';
 
 import 'apple_motion.dart';
+import 'apple_theme.dart';
 
 /// Responsive iPadOS Master-Detail Split Layout.
 ///
 /// At widths `>= 700dp` (iPad portrait and landscape), renders [master] and
-/// [detail] side-by-side separated by a subtle frosted divider. At narrower
+/// [detail] side-by-side separated by a `0.5dp` hairline divider. At narrower
 /// widths (`< 700dp`), collapses to a single-pane detail view with a slide-out
 /// [Drawer] containing [master].
 class SplitLayout extends StatelessWidget {
@@ -26,28 +27,27 @@ class SplitLayout extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final isDark = theme.brightness == Brightness.dark;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final canvasColor = isDark
+        ? AppleDarkColors.systemBackground
+        : AppleLightColors.systemBackground;
+    final separatorColor =
+        isDark ? AppleDarkColors.separator : AppleLightColors.separator;
 
     return LayoutBuilder(
       builder: (context, constraints) {
         final isWide = constraints.maxWidth >= breakpoint;
         if (isWide) {
-          final masterWidth = constraints.maxWidth >= 960 ? 336.0 : 284.0;
-          final separatorColor = isDark
-              ? Colors.white.withValues(alpha: 0.10)
-              : Colors.black.withValues(alpha: 0.08);
-          final sidebarTint = isDark
-              ? const Color(0xFF161618)
-              : const Color(0xFFF2F2F7);
+          final masterWidth = constraints.maxWidth >= 960 ? 320.0 : 284.0;
 
           return Scaffold(
+            backgroundColor: canvasColor,
             body: Row(
               children: [
                 SizedBox(
                   width: masterWidth,
                   child: ColoredBox(
-                    color: sidebarTint,
+                    color: canvasColor,
                     child: SafeArea(
                       right: false,
                       child: master,
@@ -55,13 +55,16 @@ class SplitLayout extends StatelessWidget {
                   ),
                 ),
                 Container(
-                  width: 1,
+                  width: 0.5,
                   color: separatorColor,
                 ),
                 Expanded(
-                  child: SafeArea(
-                    left: false,
-                    child: detail,
+                  child: ColoredBox(
+                    color: canvasColor,
+                    child: SafeArea(
+                      left: false,
+                      child: detail,
+                    ),
                   ),
                 ),
               ],
@@ -70,7 +73,10 @@ class SplitLayout extends StatelessWidget {
         }
 
         return Scaffold(
+          backgroundColor: canvasColor,
           drawer: Drawer(
+            backgroundColor: canvasColor,
+            surfaceTintColor: Colors.transparent,
             width: (constraints.maxWidth * 0.84).clamp(260.0, 340.0),
             child: SafeArea(
               child: master,
@@ -108,7 +114,12 @@ class SplitLayout extends StatelessWidget {
                   ),
                 ),
               ),
-              Expanded(child: detail),
+              Expanded(
+                child: ColoredBox(
+                  color: canvasColor,
+                  child: detail,
+                ),
+              ),
             ],
           ),
         );

@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/models.dart';
 import '../../shared/apple_motion.dart';
+import '../../shared/apple_theme.dart';
 import '../../state/providers.dart';
 import 'permission_gate_card.dart';
 
@@ -61,6 +62,25 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
     final sessionsState = ref.watch(sessionsProvider);
     final connectionState = ref.watch(connectionProvider);
     final chatState = ref.watch(chatProvider);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    final canvasColor = isDark
+        ? AppleDarkColors.systemBackground
+        : AppleLightColors.systemBackground;
+    final inputFillColor = isDark
+        ? AppleDarkColors.tertiarySystemBackground
+        : AppleLightColors.secondarySystemBackground;
+    final separatorColor =
+        isDark ? AppleDarkColors.separator : AppleLightColors.separator;
+    final labelColor =
+        isDark ? AppleDarkColors.label : AppleLightColors.label;
+    final secondaryLabelColor = isDark
+        ? AppleDarkColors.secondaryLabel
+        : AppleLightColors.secondaryLabel;
+    final accentColor =
+        isDark ? AppleDarkColors.accent : AppleLightColors.accent;
+    final onAccentColor =
+        isDark ? AppleDarkColors.onAccent : AppleLightColors.onAccent;
 
     final selectedSession = sessionsState.selectedSession;
     final entries = chatState.entriesFor(selectedSession?.sessionId);
@@ -75,160 +95,181 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
     const double headerHeight = 64.0;
     const double composerHeight = 76.0;
 
-    return Stack(
-      children: [
-        Positioned.fill(
-          child: selectedSession == null
-              ? _EmptyChatView(
-                  hasError: bannerError != null,
-                  onRefresh: _retryConnection,
-                )
-              : entries.isEmpty
-                  ? Center(
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 24),
-                        child: Text(
-                          selectedSession.source == SessionSource.desktop
-                              ? 'Synced from Antigravity Desktop. Send a prompt or wait for live activity.'
-                              : 'Session ready. Send a prompt to begin.',
-                          textAlign: TextAlign.center,
-                          style: AppleTypography.body(
-                            context,
-                            color: Theme.of(context)
-                                .colorScheme
-                                .onSurfaceVariant,
+    return ColoredBox(
+      color: canvasColor,
+      child: Stack(
+        children: [
+          Positioned.fill(
+            child: selectedSession == null
+                ? _EmptyChatView(
+                    hasError: bannerError != null,
+                    onRefresh: _retryConnection,
+                  )
+                : entries.isEmpty
+                    ? Center(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 24),
+                          child: Text(
+                            selectedSession.source == SessionSource.desktop
+                                ? 'Synced from Antigravity Desktop. Send a prompt or wait for live activity.'
+                                : 'Session ready. Send a prompt to begin.',
+                            textAlign: TextAlign.center,
+                            style: AppleTypography.body(
+                              context,
+                              color: secondaryLabelColor,
+                            ),
                           ),
                         ),
+                      )
+                    : ListView.builder(
+                        controller: _scrollController,
+                        padding: EdgeInsets.fromLTRB(
+                          16,
+                          headerHeight + (bannerError != null ? 88 : 16),
+                          16,
+                          composerHeight + 24,
+                        ),
+                        itemCount: entries.length,
+                        itemBuilder: (context, index) {
+                          final entry = entries[index];
+                          return _ChatEntryTile(
+                            entry: entry,
+                            sessionId: selectedSession.sessionId,
+                            resolvingPermissions:
+                                chatState.resolvingPermissions,
+                            onPermissionDecision: (requestId, decision) {
+                              unawaited(
+                                ref
+                                    .read(chatProvider.notifier)
+                                    .respondPermission(
+                                      sessionId: selectedSession.sessionId,
+                                      requestId: requestId,
+                                      decision: decision,
+                                    ),
+                              );
+                            },
+                          );
+                        },
                       ),
-                    )
-                  : ListView.builder(
-                      controller: _scrollController,
-                      padding: EdgeInsets.fromLTRB(
-                        16,
-                        headerHeight + (bannerError != null ? 88 : 16),
-                        16,
-                        composerHeight + 24,
-                      ),
-                      itemCount: entries.length,
-                      itemBuilder: (context, index) {
-                        final entry = entries[index];
-                        return _ChatEntryTile(
-                          entry: entry,
-                          sessionId: selectedSession.sessionId,
-                          resolvingPermissions: chatState.resolvingPermissions,
-                          onPermissionDecision: (requestId, decision) {
-                            unawaited(
-                              ref
-                                  .read(chatProvider.notifier)
-                                  .respondPermission(
-                                    sessionId: selectedSession.sessionId,
-                                    requestId: requestId,
-                                    decision: decision,
-                                  ),
-                            );
-                          },
-                        );
-                      },
-                    ),
-        ),
-        Positioned(
-          top: 0,
-          left: 0,
-          right: 0,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              AppleGlassBar(
-                catchlightBottom: true,
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                child: _ChatHeader(
-                  session: selectedSession,
-                  connectionPhase: connectionState.phase,
-                ),
-              ),
-              if (bannerError != null)
-                _ConnectionErrorBanner(
-                  message: bannerError,
-                  isLocalNetworkError: isLocalNetError,
-                  onRetry: _retryConnection,
-                ),
-            ],
           ),
-        ),
-        if (selectedSession != null)
           Positioned(
-            bottom: 0,
+            top: 0,
             left: 0,
             right: 0,
-            child: AppleGlassBar(
-              catchlightTop: true,
-              catchlightBottom: false,
-              padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
-              child: SafeArea(
-                top: false,
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: _promptController,
-                        minLines: 1,
-                        maxLines: 4,
-                        textInputAction: TextInputAction.send,
-                        onSubmitted: (_) =>
-                            _submitPrompt(selectedSession.sessionId),
-                        decoration: InputDecoration(
-                          hintText: 'Message ${selectedSession.title}…',
-                          isDense: true,
-                          filled: true,
-                          fillColor: Theme.of(context)
-                              .colorScheme
-                              .surfaceContainerHighest
-                              .withValues(alpha: 0.7),
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 10,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                AppleGlassBar(
+                  catchlightBottom: true,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 10,
+                  ),
+                  child: _ChatHeader(
+                    session: selectedSession,
+                    connectionPhase: connectionState.phase,
+                  ),
+                ),
+                if (bannerError != null)
+                  _ConnectionErrorBanner(
+                    message: bannerError,
+                    isLocalNetworkError: isLocalNetError,
+                    onRetry: _retryConnection,
+                  ),
+              ],
+            ),
+          ),
+          if (selectedSession != null)
+            Positioned(
+              bottom: 0,
+              left: 0,
+              right: 0,
+              child: AppleGlassBar(
+                catchlightTop: true,
+                catchlightBottom: false,
+                padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+                child: SafeArea(
+                  top: false,
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _promptController,
+                          minLines: 1,
+                          maxLines: 4,
+                          textInputAction: TextInputAction.send,
+                          style: AppleTypography.body(
+                            context,
+                            color: labelColor,
                           ),
-                          border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(20),
-                            borderSide: BorderSide.none,
+                          onSubmitted: (_) =>
+                              _submitPrompt(selectedSession.sessionId),
+                          decoration: InputDecoration(
+                            hintText: 'Message ${selectedSession.title}…',
+                            hintStyle: AppleTypography.body(
+                              context,
+                              color: secondaryLabelColor,
+                            ),
+                            isDense: true,
+                            filled: true,
+                            fillColor: inputFillColor,
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 10,
+                            ),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(20),
+                              borderSide: BorderSide.none,
+                            ),
                           ),
                         ),
                       ),
-                    ),
-                    const SizedBox(width: 8),
-                    if (selectedSession.state == SessionState.running ||
-                        selectedSession.state ==
-                            SessionState.awaitingPermission)
+                      const SizedBox(width: 8),
+                      if (selectedSession.state == SessionState.running ||
+                          selectedSession.state ==
+                              SessionState.awaitingPermission)
+                        ApplePressScale(
+                          enabled: !chatState.isCancelling,
+                          child: IconButton.outlined(
+                            tooltip: 'Stop',
+                            style: IconButton.styleFrom(
+                              foregroundColor: accentColor,
+                              side: BorderSide(
+                                color: separatorColor,
+                                width: 0.5,
+                              ),
+                            ),
+                            onPressed: chatState.isCancelling
+                                ? null
+                                : () => ref
+                                    .read(chatProvider.notifier)
+                                    .cancel(selectedSession.sessionId),
+                            icon: const Icon(Icons.stop_rounded),
+                          ),
+                        ),
+                      const SizedBox(width: 4),
                       ApplePressScale(
-                        enabled: !chatState.isCancelling,
-                        child: IconButton.outlined(
-                          tooltip: 'Stop',
-                          onPressed: chatState.isCancelling
+                        enabled: !chatState.isSending,
+                        child: FilledButton.icon(
+                          style: FilledButton.styleFrom(
+                            backgroundColor: accentColor,
+                            foregroundColor: onAccentColor,
+                          ),
+                          onPressed: chatState.isSending
                               ? null
-                              : () => ref
-                                  .read(chatProvider.notifier)
-                                  .cancel(selectedSession.sessionId),
-                          icon: const Icon(Icons.stop_rounded),
+                              : () => _submitPrompt(selectedSession.sessionId),
+                          icon:
+                              const Icon(Icons.arrow_upward_rounded, size: 18),
+                          label: const Text('Send'),
                         ),
                       ),
-                    const SizedBox(width: 4),
-                    ApplePressScale(
-                      enabled: !chatState.isSending,
-                      child: FilledButton.icon(
-                        onPressed: chatState.isSending
-                            ? null
-                            : () => _submitPrompt(selectedSession.sessionId),
-                        icon: const Icon(Icons.arrow_upward_rounded, size: 18),
-                        label: const Text('Send'),
-                      ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ),
-          ),
-      ],
+        ],
+      ),
     );
   }
 }
@@ -244,15 +285,24 @@ class _ChatHeader extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final colors = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final labelColor =
+        isDark ? AppleDarkColors.label : AppleLightColors.label;
+    final secondaryLabelColor = isDark
+        ? AppleDarkColors.secondaryLabel
+        : AppleLightColors.secondaryLabel;
+
     final statusColor = switch (connectionPhase) {
-      ConnectionPhase.connected => const Color(0xFF34C759),
+      ConnectionPhase.connected =>
+        isDark ? AppleDarkColors.systemGreen : AppleLightColors.systemGreen,
       ConnectionPhase.connecting ||
       ConnectionPhase.authenticating ||
       ConnectionPhase.reconnecting =>
-        const Color(0xFFFF9F0A),
-      ConnectionPhase.error => colors.error,
-      ConnectionPhase.disconnected => colors.outline,
+        isDark ? AppleDarkColors.systemOrange : AppleLightColors.systemOrange,
+      ConnectionPhase.error =>
+        isDark ? AppleDarkColors.systemRed : AppleLightColors.systemRed,
+      ConnectionPhase.disconnected =>
+        isDark ? AppleDarkColors.chevron : AppleLightColors.separator,
     };
 
     return Row(
@@ -275,7 +325,7 @@ class _ChatHeader extends StatelessWidget {
                 session?.title.isNotEmpty == true
                     ? session!.title
                     : 'No Session Selected',
-                style: AppleTypography.titleMedium(context),
+                style: AppleTypography.titleMedium(context, color: labelColor),
                 overflow: TextOverflow.ellipsis,
               ),
               if (session != null)
@@ -283,7 +333,7 @@ class _ChatHeader extends StatelessWidget {
                   '${session!.source.wireName.toUpperCase()} • ${session!.state.wireName.replaceAll('_', ' ')}',
                   style: AppleTypography.caption(
                     context,
-                    color: colors.onSurfaceVariant,
+                    color: secondaryLabelColor,
                   ),
                 ),
             ],
@@ -334,6 +384,9 @@ class _ConnectionErrorBanner extends StatelessWidget {
             const SizedBox(width: 8),
             ApplePressScale(
               child: TextButton(
+                style: TextButton.styleFrom(
+                  foregroundColor: colors.onErrorContainer,
+                ),
                 onPressed: onRetry,
                 child: const Text('Retry'),
               ),
@@ -356,7 +409,17 @@ class _EmptyChatView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final colors = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final labelColor =
+        isDark ? AppleDarkColors.label : AppleLightColors.label;
+    final secondaryLabelColor = isDark
+        ? AppleDarkColors.secondaryLabel
+        : AppleLightColors.secondaryLabel;
+    final separatorColor =
+        isDark ? AppleDarkColors.separator : AppleLightColors.separator;
+    final accentColor =
+        isDark ? AppleDarkColors.accent : AppleLightColors.accent;
+
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(24),
@@ -366,12 +429,12 @@ class _EmptyChatView extends StatelessWidget {
             Icon(
               Icons.forum_outlined,
               size: 40,
-              color: colors.onSurfaceVariant,
+              color: secondaryLabelColor,
             ),
             const SizedBox(height: 12),
             Text(
               'Select or start a session',
-              style: AppleTypography.titleLarge(context),
+              style: AppleTypography.titleLarge(context, color: labelColor),
             ),
             const SizedBox(height: 6),
             Text(
@@ -379,13 +442,17 @@ class _EmptyChatView extends StatelessWidget {
               textAlign: TextAlign.center,
               style: AppleTypography.body(
                 context,
-                color: colors.onSurfaceVariant,
+                color: secondaryLabelColor,
               ),
             ),
             if (!hasError) ...[
               const SizedBox(height: 16),
               ApplePressScale(
                 child: OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: accentColor,
+                    side: BorderSide(color: separatorColor, width: 0.5),
+                  ),
                   onPressed: onRefresh,
                   icon: const Icon(Icons.refresh_rounded),
                   label: const Text('Refresh Sessions'),
@@ -415,7 +482,32 @@ class _ChatEntryTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final colors = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final labelColor =
+        isDark ? AppleDarkColors.label : AppleLightColors.label;
+    final secondaryLabelColor = isDark
+        ? AppleDarkColors.secondaryLabel
+        : AppleLightColors.secondaryLabel;
+    final cardColor = isDark
+        ? AppleDarkColors.secondarySystemBackground
+        : AppleLightColors.secondarySystemBackground;
+    final userBubbleColor = isDark
+        ? AppleDarkColors.tertiarySystemBackground
+        : AppleLightColors.accent;
+    final userBubbleTextColor =
+        isDark ? AppleDarkColors.label : AppleLightColors.onAccent;
+    final separatorColor =
+        isDark ? AppleDarkColors.separator : AppleLightColors.separator;
+    final accentColor =
+        isDark ? AppleDarkColors.accent : AppleLightColors.accent;
+    final redColor =
+        isDark ? AppleDarkColors.systemRed : AppleLightColors.systemRed;
+    final pillFill = isDark
+        ? AppleDarkColors.systemFill
+        : AppleLightColors.tertiarySystemBackground;
+    final pillTextColor =
+        isDark ? const Color(0xFFEBEBF5) : AppleLightColors.label;
 
     return switch (entry) {
       UserMessageEntry(:final text) => Align(
@@ -425,30 +517,64 @@ class _ChatEntryTile extends StatelessWidget {
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
             constraints: const BoxConstraints(maxWidth: 560),
             decoration: BoxDecoration(
-              color: colors.primary,
-              borderRadius: BorderRadius.circular(18),
+              color: userBubbleColor,
+              borderRadius: const BorderRadius.only(
+                topLeft: Radius.circular(18),
+                topRight: Radius.circular(18),
+                bottomLeft: Radius.circular(18),
+                bottomRight: Radius.circular(6),
+              ),
             ),
             child: SelectableText(
               text,
-              style: AppleTypography.body(context, color: colors.onPrimary),
+              style: AppleTypography.body(context, color: userBubbleTextColor),
             ),
           ),
         ),
-      AssistantMessageEntry(:final text, :final isStreaming) => Container(
-          margin: const EdgeInsets.symmetric(vertical: 6),
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            color: colors.surfaceContainerLow,
-            borderRadius: BorderRadius.circular(16),
-          ),
+      AssistantMessageEntry(:final text, :final isStreaming) => Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 2),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               MarkdownBody(
                 data: text,
                 selectable: true,
-                styleSheet: MarkdownStyleSheet.fromTheme(Theme.of(context))
-                    .copyWith(p: AppleTypography.body(context)),
+                styleSheet: MarkdownStyleSheet.fromTheme(theme).copyWith(
+                  a: TextStyle(
+                    color: accentColor,
+                    decoration: TextDecoration.underline,
+                  ),
+                  p: AppleTypography.body(context, color: labelColor),
+                  h1: AppleTypography.display(context, color: labelColor),
+                  h2: AppleTypography.titleLarge(context, color: labelColor),
+                  h3: AppleTypography.titleMedium(context, color: labelColor),
+                  code: AppleTypography.caption(
+                    context,
+                    color: labelColor,
+                  ).copyWith(
+                    fontFamily: 'monospace',
+                    fontSize: 13,
+                    backgroundColor: cardColor,
+                  ),
+                  codeblockPadding: const EdgeInsets.all(12),
+                  codeblockDecoration: BoxDecoration(
+                    color: cardColor,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: separatorColor, width: 1.0),
+                  ),
+                  blockquoteDecoration: BoxDecoration(
+                    color: cardColor,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border(
+                      left: BorderSide(color: accentColor, width: 3),
+                    ),
+                  ),
+                  horizontalRuleDecoration: BoxDecoration(
+                    border: Border(
+                      top: BorderSide(color: separatorColor, width: 0.5),
+                    ),
+                  ),
+                ),
               ),
               if (isStreaming) ...[
                 const SizedBox(height: 6),
@@ -456,7 +582,7 @@ class _ChatEntryTile extends StatelessWidget {
                   'Streaming…',
                   style: AppleTypography.caption(
                     context,
-                    color: colors.primary,
+                    color: secondaryLabelColor,
                   ),
                 ),
               ],
@@ -466,23 +592,25 @@ class _ChatEntryTile extends StatelessWidget {
       ThoughtEntry(:final text) => Container(
           margin: const EdgeInsets.symmetric(vertical: 4),
           decoration: BoxDecoration(
-            color: colors.surfaceContainerLow.withValues(alpha: 0.7),
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: colors.outlineVariant),
+            color: cardColor,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: separatorColor, width: 0.5),
           ),
           child: ExpansionTile(
             shape: const Border(),
             collapsedShape: const Border(),
+            iconColor: secondaryLabelColor,
+            collapsedIconColor: secondaryLabelColor,
             leading: Icon(
               Icons.psychology_outlined,
               size: 18,
-              color: colors.onSurfaceVariant,
+              color: secondaryLabelColor,
             ),
             title: Text(
               'Thought process',
               style: AppleTypography.caption(
                 context,
-                color: colors.onSurfaceVariant,
+                color: secondaryLabelColor,
               ),
             ),
             childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
@@ -493,7 +621,7 @@ class _ChatEntryTile extends StatelessWidget {
                   text,
                   style: AppleTypography.caption(
                     context,
-                    color: colors.onSurfaceVariant,
+                    color: secondaryLabelColor,
                   ),
                 ),
               ),
@@ -510,30 +638,42 @@ class _ChatEntryTile extends StatelessWidget {
           margin: const EdgeInsets.symmetric(vertical: 4),
           padding: const EdgeInsets.all(12),
           decoration: BoxDecoration(
-            color: colors.surfaceContainerLow,
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: colors.outlineVariant),
+            color: cardColor,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: separatorColor, width: 0.5),
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Row(
                 children: [
-                  Icon(Icons.build_outlined, size: 16, color: colors.primary),
+                  Icon(Icons.build_outlined, size: 16, color: accentColor),
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
                       toolName,
-                      style: AppleTypography.titleMedium(context),
+                      style: AppleTypography.titleMedium(
+                        context,
+                        color: labelColor,
+                      ),
                     ),
                   ),
-                  Chip(
-                    label: Text(
-                      status,
-                      style: AppleTypography.badge(context),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 3,
                     ),
-                    visualDensity: VisualDensity.compact,
-                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    decoration: BoxDecoration(
+                      color: pillFill,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      status,
+                      style: AppleTypography.badge(
+                        context,
+                        color: pillTextColor,
+                      ),
+                    ),
                   ),
                 ],
               ),
@@ -545,7 +685,7 @@ class _ChatEntryTile extends StatelessWidget {
                   overflow: TextOverflow.ellipsis,
                   style: AppleTypography.caption(
                     context,
-                    color: colors.onSurfaceVariant,
+                    color: secondaryLabelColor,
                   ).copyWith(fontFamily: 'monospace'),
                 ),
               ],
@@ -555,7 +695,10 @@ class _ChatEntryTile extends StatelessWidget {
                   outputPreview,
                   maxLines: 4,
                   overflow: TextOverflow.ellipsis,
-                  style: AppleTypography.caption(context),
+                  style: AppleTypography.caption(
+                    context,
+                    color: labelColor,
+                  ),
                 ),
               ],
             ],
@@ -576,7 +719,7 @@ class _ChatEntryTile extends StatelessWidget {
               message,
               style: AppleTypography.caption(
                 context,
-                color: isError ? colors.error : colors.onSurfaceVariant,
+                color: isError ? redColor : secondaryLabelColor,
               ),
             ),
           ),
