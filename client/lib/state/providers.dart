@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:http/http.dart' as http;
 
 import '../data/bridge_client.dart';
 import '../data/bridge_socket.dart';
@@ -27,6 +29,36 @@ class PairingConfigNotifier extends AsyncNotifier<PairingConfig?> {
     final store = ref.read(pairingStoreProvider);
     await store.save(config);
     state = AsyncData(config);
+  }
+
+  /// Parses a `v1` or `v2` pairing URI, performing `/v1/pair` code exchange
+  /// for `v2`, then saves and activates the resulting [PairingConfig].
+  Future<PairingConfig> pairFromUri(
+    String raw, {
+    String deviceName = 'iPad',
+    http.Client? httpClient,
+  }) async {
+    final payload = PairingUriPayload.parse(raw);
+    final PairingConfig config;
+    if (payload.version == PairingUriVersion.v2) {
+      config = await BridgeRestClient.exchangePairingCode(
+        host: payload.host,
+        port: payload.port,
+        useTls: payload.useTls,
+        code: payload.code!,
+        deviceName: deviceName,
+        httpClient: httpClient,
+      );
+    } else {
+      config = PairingConfig(
+        host: payload.host,
+        port: payload.port,
+        token: payload.token!,
+        useTls: payload.useTls,
+      );
+    }
+    await pair(config);
+    return config;
   }
 
   Future<void> unpair() async {
@@ -92,81 +124,274 @@ final connectionProvider =
 );
 
 class ConnectionNotifier extends Notifier<ConnectionStateModel> {
+  static const Duration minBackoffDelay = Duration(milliseconds: 500);
+  static const Duration maxBackoffDelay = Duration(seconds: 30);
+  static final math.Random _sharedRandom = math.Random();
+
+  Timer? _retryTimer;
+  int _retryAttempt = 0;
+  bool _manuallyDisconnected = false;
+  bool _isConnecting = false;
+  bool _isActive = false;
+  bool _epochChangedInAttempt = false;
+  Future<void>? _pendingEpochReload;
+  int _generation = 0;
+
+  /// Computes a bounded exponential backoff duration (`500ms` -> `30s`) with jitter.
+  static Duration computeBackoffDelay(int attempt, {math.Random? random}) {
+    final safeAttempt = attempt < 0 ? 0 : (attempt > 10 ? 10 : attempt);
+    final rawBaseMs = minBackoffDelay.inMilliseconds * (1 << safeAttempt);
+    final cappedBaseMs = math.min(rawBaseMs, maxBackoffDelay.inMilliseconds);
+    final rng = random ?? _sharedRandom;
+    final minMs = math.max(
+      minBackoffDelay.inMilliseconds,
+      (cappedBaseMs * 0.8).round(),
+    );
+    final maxMs = math.min(
+      maxBackoffDelay.inMilliseconds,
+      (cappedBaseMs * 1.2).round(),
+    );
+    final delayMs =
+        minMs + (maxMs > minMs ? rng.nextInt(maxMs - minMs + 1) : 0);
+    return Duration(milliseconds: delayMs);
+  }
+
   @override
   ConnectionStateModel build() {
+    _cancelRetry();
+    _retryAttempt = 0;
+    _manuallyDisconnected = false;
+    _isConnecting = false;
+    _epochChangedInAttempt = false;
+    _pendingEpochReload = null;
+    _generation += 1;
+    _isActive = true;
+
     final socket = ref.watch(bridgeSocketProvider);
     if (socket == null) {
+      ref.onDispose(() {
+        _isActive = false;
+        _generation += 1;
+        _cancelRetry();
+      });
       return const ConnectionStateModel();
     }
 
-    final sub = socket.phases.listen((phase) {
+    final phaseSub = socket.phases.listen((phase) {
+      if (!_isActive) {
+        return;
+      }
+      if (phase == ConnectionPhase.disconnected &&
+          state.phase == ConnectionPhase.error &&
+          _retryTimer != null) {
+        return;
+      }
       state = state.copyWith(
         phase: phase,
         clearError: phase == ConnectionPhase.connected,
         isLocalNetworkError:
             phase == ConnectionPhase.connected ? false : null,
       );
+      if (phase == ConnectionPhase.connected) {
+        _retryAttempt = 0;
+        _cancelRetry();
+      } else if (!_manuallyDisconnected &&
+          !_isConnecting &&
+          _retryTimer == null &&
+          (phase == ConnectionPhase.disconnected ||
+              phase == ConnectionPhase.error)) {
+        _scheduleReconnect();
+      }
     });
-    ref.onDispose(sub.cancel);
 
-    Future.microtask(connect);
+    final epochSub = socket.epochChanges.listen((epoch) {
+      if (!_isActive) {
+        return;
+      }
+      _handleEpochChanged(socket, epoch);
+    });
+
+    ref.onDispose(() {
+      _isActive = false;
+      _generation += 1;
+      _cancelRetry();
+      unawaited(phaseSub.cancel());
+      unawaited(epochSub.cancel());
+    });
+
+    final scheduledGen = _generation;
+    Future.microtask(() {
+      if (_isActive && !_manuallyDisconnected && scheduledGen == _generation) {
+        unawaited(connect());
+      }
+    });
     return ConnectionStateModel(phase: socket.phase);
   }
 
-  Future<void> connect() async {
-    final socket = ref.read(bridgeSocketProvider);
-    if (socket == null) {
+  void _cancelRetry() {
+    _retryTimer?.cancel();
+    _retryTimer = null;
+  }
+
+  void _scheduleReconnect() {
+    if (!_isActive || _manuallyDisconnected) {
       return;
     }
+    _cancelRetry();
+    final delay = computeBackoffDelay(_retryAttempt);
+    _retryAttempt += 1;
+    final scheduledGen = _generation;
+    _retryTimer = Timer(delay, () {
+      _retryTimer = null;
+      if (!_isActive || _manuallyDisconnected || scheduledGen != _generation) {
+        return;
+      }
+      unawaited(_runReconnect(resetBackoff: false));
+    });
+  }
+
+  void _handleEpochChanged(BridgeSocket socket, String epoch) {
+    _epochChangedInAttempt = true;
+    socket.resetAllSeq();
+    unawaited(_persistLastEpoch(epoch));
+    _pendingEpochReload = _reloadSessionsSafely();
+  }
+
+  Future<void> _reloadSessionsSafely() async {
     try {
-      state = state.copyWith(
-        phase: ConnectionPhase.connecting,
-        clearError: true,
-        isLocalNetworkError: false,
-      );
-      await socket.connect();
-      final selectedId = ref.read(sessionsProvider).selectedSessionId;
-      socket.subscribe(selectedId);
-      state = state.copyWith(
-        phase: ConnectionPhase.connected,
-        clearError: true,
-        isLocalNetworkError: false,
-      );
-    } catch (error) {
-      _handleConnectionError(error);
+      await ref.read(sessionsProvider.notifier).loadSessions();
+    } catch (_) {
+      // SessionsNotifier surfaces its own error state.
     }
   }
 
-  Future<void> reconnect() async {
-    final socket = ref.read(bridgeSocketProvider);
-    if (socket == null) {
+  Future<void> _persistLastEpoch(String epoch) async {
+    final trimmed = epoch.trim();
+    if (trimmed.isEmpty || !_isActive) {
+      return;
+    }
+    final inMemory = ref.read(pairingConfigProvider).value;
+    if (inMemory == null) {
       return;
     }
     try {
+      final store = ref.read(pairingStoreProvider);
+      final base = await store.load() ?? inMemory;
+      if (!_isActive || ref.read(pairingConfigProvider).value == null) {
+        return;
+      }
+      if (base.lastEpoch == trimmed) {
+        return;
+      }
+      await store.save(base.copyWith(lastEpoch: trimmed));
+    } catch (_) {
+      // Ignore persistence errors (e.g. unmocked SharedPreferences in tests).
+    }
+  }
+
+  Future<void> connect() {
+    if (_isConnecting) {
+      return Future<void>.value();
+    }
+    return _executeConnectionAttempt(
+      pendingPhase: ConnectionPhase.connecting,
+      action: (socket) => socket.connect(),
+      forceSubscribe: true,
+      reloadSessionsWhenEpochUnchanged: false,
+    );
+  }
+
+  Future<void> reconnect() => _runReconnect(resetBackoff: true);
+
+  Future<void> _runReconnect({required bool resetBackoff}) {
+    return _executeConnectionAttempt(
+      pendingPhase: ConnectionPhase.reconnecting,
+      action: (socket) => socket.reconnect(),
+      forceSubscribe: false,
+      reloadSessionsWhenEpochUnchanged: true,
+      resetBackoff: resetBackoff,
+    );
+  }
+
+  Future<void> _executeConnectionAttempt({
+    required ConnectionPhase pendingPhase,
+    required Future<void> Function(BridgeSocket socket) action,
+    required bool forceSubscribe,
+    required bool reloadSessionsWhenEpochUnchanged,
+    bool resetBackoff = false,
+  }) async {
+    final socket = ref.read(bridgeSocketProvider);
+    if (socket == null || !_isActive) {
+      return;
+    }
+    _manuallyDisconnected = false;
+    _cancelRetry();
+    if (resetBackoff) {
+      _retryAttempt = 0;
+    }
+    _isConnecting = true;
+    _epochChangedInAttempt = false;
+    _pendingEpochReload = null;
+    final gen = ++_generation;
+    try {
       state = state.copyWith(
-        phase: ConnectionPhase.reconnecting,
+        phase: pendingPhase,
         clearError: true,
         isLocalNetworkError: false,
       );
-      await socket.reconnect();
+      await action(socket);
+      if (!_isActive || gen != _generation || _manuallyDisconnected) {
+        return;
+      }
+      if (forceSubscribe || !socket.hasSubscription) {
+        final selectedId = ref.read(sessionsProvider).selectedSessionId;
+        socket.subscribe(selectedId);
+      }
+      final epoch = socket.currentEpoch;
+      if (epoch != null && epoch.isNotEmpty && !_epochChangedInAttempt) {
+        unawaited(_persistLastEpoch(epoch));
+      }
+      _retryAttempt = 0;
+      _cancelRetry();
       state = state.copyWith(
         phase: ConnectionPhase.connected,
         clearError: true,
         isLocalNetworkError: false,
       );
-      await ref.read(sessionsProvider.notifier).loadSessions();
+      final pendingReload = _pendingEpochReload;
+      _pendingEpochReload = null;
+      if (pendingReload != null) {
+        await pendingReload;
+      } else if (reloadSessionsWhenEpochUnchanged) {
+        await ref.read(sessionsProvider.notifier).loadSessions();
+      }
     } catch (error) {
+      if (!_isActive || gen != _generation || _manuallyDisconnected) {
+        return;
+      }
       _handleConnectionError(error);
+      _scheduleReconnect();
+    } finally {
+      if (gen == _generation) {
+        _isConnecting = false;
+      }
     }
   }
 
   Future<void> disconnect() async {
+    _manuallyDisconnected = true;
+    _generation += 1;
+    _isConnecting = false;
+    _cancelRetry();
     final socket = ref.read(bridgeSocketProvider);
     if (socket == null) {
+      state = const ConnectionStateModel(phase: ConnectionPhase.disconnected);
       return;
     }
     await socket.disconnect();
-    state = const ConnectionStateModel(phase: ConnectionPhase.disconnected);
+    if (_isActive) {
+      state = const ConnectionStateModel(phase: ConnectionPhase.disconnected);
+    }
   }
 
   void _handleConnectionError(Object error) {

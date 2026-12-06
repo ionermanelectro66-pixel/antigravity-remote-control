@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../../domain/models.dart';
 import '../../shared/apple_motion.dart';
+import '../../shared/apple_theme.dart';
 
 /// Interactive tool-execution gate requesting explicit Approve / Deny action.
 class PermissionGateCard extends StatelessWidget {
@@ -23,17 +24,39 @@ class PermissionGateCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final colors = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
     final isPending = permission.status == PermissionStatus.pending;
     final highContrast = MediaQuery.highContrastOf(context);
 
+    final cardColor = isDark
+        ? AppleDarkColors.secondarySystemBackground
+        : AppleLightColors.secondarySystemBackground;
+    final denyBgColor = isDark
+        ? AppleDarkColors.tertiarySystemBackground
+        : AppleLightColors.tertiarySystemBackground;
+    final separatorColor =
+        isDark ? AppleDarkColors.separator : AppleLightColors.separator;
+    final labelColor =
+        isDark ? AppleDarkColors.label : AppleLightColors.label;
+    final secondaryLabelColor = isDark
+        ? AppleDarkColors.secondaryLabel
+        : AppleLightColors.secondaryLabel;
+    final greenColor =
+        isDark ? AppleDarkColors.systemGreen : AppleLightColors.systemGreen;
+    final orangeColor =
+        isDark ? AppleDarkColors.systemOrange : AppleLightColors.systemOrange;
+    final redColor =
+        isDark ? AppleDarkColors.systemRed : AppleLightColors.systemRed;
+    final mutedColor =
+        isDark ? AppleDarkColors.chevron : AppleLightColors.separator;
+
     final Color accentColor = switch (permission.status) {
-      PermissionStatus.pending => const Color(0xFFFF9F0A),
+      PermissionStatus.pending => orangeColor,
       PermissionStatus.resolved =>
         permission.decision == PermissionDecision.approve
-            ? const Color(0xFF34C759)
-            : colors.error,
-      PermissionStatus.expired => colors.outline,
+            ? greenColor
+            : redColor,
+      PermissionStatus.expired => mutedColor,
     };
 
     final String statusLabel = switch (permission.status) {
@@ -45,17 +68,22 @@ class PermissionGateCard extends StatelessWidget {
       PermissionStatus.expired => 'Expired',
     };
 
+    final Color borderColor = highContrast
+        ? accentColor
+        : (isPending
+            ? accentColor.withValues(alpha: 0.45)
+            : separatorColor);
+    final double borderWidth = highContrast ? 1.5 : (isPending ? 1.0 : 0.5);
+
     return Container(
       margin: const EdgeInsets.symmetric(vertical: 6),
       padding: EdgeInsets.all(AppleTypography.scaledSpacing(context, 14)),
       decoration: BoxDecoration(
-        color: colors.surfaceContainerLow,
-        borderRadius: BorderRadius.circular(16),
+        color: cardColor,
+        borderRadius: BorderRadius.circular(14),
         border: Border.all(
-          color: highContrast
-              ? accentColor
-              : accentColor.withValues(alpha: 0.45),
-          width: highContrast ? 1.5 : 1.0,
+          color: borderColor,
+          width: borderWidth,
         ),
       ),
       child: Column(
@@ -76,7 +104,10 @@ class PermissionGateCard extends StatelessWidget {
               Expanded(
                 child: Text(
                   permission.toolName,
-                  style: AppleTypography.titleMedium(context),
+                  style: AppleTypography.titleMedium(
+                    context,
+                    color: labelColor,
+                  ),
                 ),
               ),
               Container(
@@ -99,7 +130,7 @@ class PermissionGateCard extends StatelessWidget {
               permission.description,
               style: AppleTypography.body(
                 context,
-                color: colors.onSurfaceVariant,
+                color: secondaryLabelColor,
               ),
             ),
           ],
@@ -109,14 +140,17 @@ class PermissionGateCard extends StatelessWidget {
               width: double.infinity,
               padding: const EdgeInsets.all(10),
               decoration: BoxDecoration(
-                color: colors.surfaceContainerHighest.withValues(alpha: 0.6),
+                color: isDark
+                    ? AppleDarkColors.systemBackground
+                    : AppleLightColors.systemBackground,
                 borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: separatorColor, width: 0.5),
               ),
               child: SelectableText(
                 const JsonEncoder.withIndent('  ').convert(permission.args),
                 style: AppleTypography.caption(
                   context,
-                  color: colors.onSurface,
+                  color: labelColor,
                 ).copyWith(fontFamily: 'monospace'),
               ),
             ),
@@ -125,7 +159,7 @@ class PermissionGateCard extends StatelessWidget {
             const SizedBox(height: 8),
             Text(
               errorMessage!,
-              style: AppleTypography.caption(context, color: colors.error),
+              style: AppleTypography.caption(context, color: redColor),
             ),
           ],
           if (isPending) ...[
@@ -136,6 +170,15 @@ class PermissionGateCard extends StatelessWidget {
                   child: ApplePressScale(
                     enabled: !isSubmitting,
                     child: OutlinedButton(
+                      style: OutlinedButton.styleFrom(
+                        backgroundColor: denyBgColor,
+                        foregroundColor: redColor,
+                        disabledBackgroundColor:
+                            denyBgColor.withValues(alpha: 0.5),
+                        disabledForegroundColor:
+                            redColor.withValues(alpha: 0.5),
+                        side: BorderSide(color: separatorColor, width: 0.5),
+                      ),
                       onPressed: isSubmitting
                           ? null
                           : () => onDecision(PermissionDecision.deny),
@@ -148,6 +191,14 @@ class PermissionGateCard extends StatelessWidget {
                   child: ApplePressScale(
                     enabled: !isSubmitting,
                     child: FilledButton(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: greenColor,
+                        foregroundColor: AppleDarkColors.onAccent,
+                        disabledBackgroundColor:
+                            greenColor.withValues(alpha: 0.5),
+                        disabledForegroundColor:
+                            AppleDarkColors.onAccent.withValues(alpha: 0.7),
+                      ),
                       onPressed: isSubmitting
                           ? null
                           : () => onDecision(PermissionDecision.approve),

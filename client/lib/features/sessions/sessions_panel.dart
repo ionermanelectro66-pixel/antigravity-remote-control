@@ -1,14 +1,16 @@
 import 'dart:async';
 
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/models.dart';
 import '../../shared/apple_motion.dart';
+import '../../shared/apple_theme.dart';
 import '../../state/providers.dart';
 
-/// Master sidebar displaying badged ACP & Desktop sessions, Desktop sync,
-/// New ACP Session sheet, and Unpair action.
+/// Master sidebar displaying iOS 16 inset-grouped ACP & Desktop sessions,
+/// Desktop sync, New ACP Session sheet, and Unpair action.
 class SessionsPanel extends ConsumerWidget {
   const SessionsPanel({super.key});
 
@@ -16,11 +18,15 @@ class SessionsPanel extends ConsumerWidget {
     BuildContext context,
     WidgetRef ref,
   ) async {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     unawaited(ref.read(workspacesProvider.notifier).refresh());
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
+      backgroundColor: isDark
+          ? AppleDarkColors.secondarySystemBackground
+          : AppleLightColors.systemBackground,
       builder: (sheetContext) => const _NewAcpSessionSheet(),
     );
   }
@@ -28,7 +34,21 @@ class SessionsPanel extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final sessionsState = ref.watch(sessionsProvider);
-    final colors = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final labelColor =
+        isDark ? AppleDarkColors.label : AppleLightColors.label;
+    final secondaryLabelColor = isDark
+        ? AppleDarkColors.secondaryLabel
+        : AppleLightColors.secondaryLabel;
+    final cardColor = isDark
+        ? AppleDarkColors.secondarySystemBackground
+        : AppleLightColors.secondarySystemBackground;
+    final separatorColor =
+        isDark ? AppleDarkColors.separator : AppleLightColors.separator;
+    final accentColor =
+        isDark ? AppleDarkColors.accent : AppleLightColors.accent;
+    final onAccentColor =
+        isDark ? AppleDarkColors.onAccent : AppleLightColors.onAccent;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -40,13 +60,14 @@ class SessionsPanel extends ConsumerWidget {
               Expanded(
                 child: Text(
                   'Sessions',
-                  style: AppleTypography.titleLarge(context),
+                  style: AppleTypography.titleLarge(context, color: labelColor),
                 ),
               ),
               ApplePressScale(
                 enabled: !sessionsState.isSyncingDesktop,
                 child: IconButton(
                   tooltip: 'Sync Desktop Sessions',
+                  color: accentColor,
                   onPressed: sessionsState.isSyncingDesktop
                       ? null
                       : () => ref
@@ -64,6 +85,7 @@ class SessionsPanel extends ConsumerWidget {
               ApplePressScale(
                 child: IconButton(
                   tooltip: 'Unpair Bridge',
+                  color: secondaryLabelColor,
                   onPressed: () =>
                       ref.read(pairingConfigProvider.notifier).unpair(),
                   icon: const Icon(Icons.link_off_rounded),
@@ -76,13 +98,17 @@ class SessionsPanel extends ConsumerWidget {
           padding: const EdgeInsets.symmetric(horizontal: 16),
           child: ApplePressScale(
             child: FilledButton.icon(
+              style: FilledButton.styleFrom(
+                backgroundColor: accentColor,
+                foregroundColor: onAccentColor,
+              ),
               onPressed: () => _openNewSessionSheet(context, ref),
               icon: const Icon(Icons.add_rounded),
               label: const Text('New ACP Session'),
             ),
           ),
         ),
-        const SizedBox(height: 12),
+        const SizedBox(height: 14),
         if (sessionsState.isLoading && sessionsState.items.isEmpty)
           const Expanded(
             child: Center(child: CircularProgressIndicator()),
@@ -97,42 +123,79 @@ class SessionsPanel extends ConsumerWidget {
                   textAlign: TextAlign.center,
                   style: AppleTypography.caption(
                     context,
-                    color: colors.onSurfaceVariant,
+                    color: secondaryLabelColor,
                   ),
                 ),
               ),
             ),
           )
-        else
+        else ...[
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 0, 16, 8),
+            child: Text(
+              'SESSIONS',
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w500,
+                letterSpacing: 0.5,
+                color: secondaryLabelColor,
+              ),
+            ),
+          ),
           Expanded(
             child: RefreshIndicator(
               onRefresh: () =>
                   ref.read(sessionsProvider.notifier).loadSessions(),
-              child: ListView.separated(
-                padding: const EdgeInsets.fromLTRB(12, 0, 12, 16),
-                itemCount: sessionsState.items.length,
-                separatorBuilder: (_, _) => const SizedBox(height: 6),
-                itemBuilder: (context, index) {
-                  final session = sessionsState.items[index];
-                  final isSelected =
-                      session.sessionId == sessionsState.selectedSessionId;
-                  return _SessionCard(
-                    session: session,
-                    selected: isSelected,
-                    onTap: () {
-                      ref
-                          .read(sessionsProvider.notifier)
-                          .selectSession(session.sessionId);
-                      final scaffold = Scaffold.maybeOf(context);
-                      if (scaffold != null && scaffold.isDrawerOpen) {
-                        scaffold.closeDrawer();
-                      }
-                    },
-                  );
-                },
+              child: ListView(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                physics: const AlwaysScrollableScrollPhysics(),
+                children: [
+                  Container(
+                    decoration: BoxDecoration(
+                      color: cardColor,
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(10),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          for (var i = 0;
+                              i < sessionsState.items.length;
+                              i++) ...[
+                            if (i > 0)
+                              Container(
+                                height: 0.5,
+                                color: separatorColor,
+                              ),
+                            _SessionCard(
+                              session: sessionsState.items[i],
+                              selected: sessionsState.items[i].sessionId ==
+                                  sessionsState.selectedSessionId,
+                              isFirst: i == 0,
+                              isLast: i == sessionsState.items.length - 1,
+                              onTap: () {
+                                ref
+                                    .read(sessionsProvider.notifier)
+                                    .selectSession(
+                                      sessionsState.items[i].sessionId,
+                                    );
+                                final scaffold = Scaffold.maybeOf(context);
+                                if (scaffold != null && scaffold.isDrawerOpen) {
+                                  scaffold.closeDrawer();
+                                }
+                              },
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ),
           ),
+        ],
       ],
     );
   }
@@ -142,124 +205,179 @@ class _SessionCard extends StatelessWidget {
   const _SessionCard({
     required this.session,
     required this.selected,
+    required this.isFirst,
+    required this.isLast,
     required this.onTap,
   });
 
   final SessionItem session;
   final bool selected;
+  final bool isFirst;
+  final bool isLast;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    final colors = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final labelColor =
+        isDark ? AppleDarkColors.label : AppleLightColors.label;
+    final secondaryLabelColor = isDark
+        ? AppleDarkColors.secondaryLabel
+        : AppleLightColors.secondaryLabel;
+    final cardColor = isDark
+        ? AppleDarkColors.secondarySystemBackground
+        : AppleLightColors.secondarySystemBackground;
+    final selectedColor = isDark
+        ? AppleDarkColors.tertiarySystemBackground
+        : AppleLightColors.tertiarySystemBackground;
+    final selectedBorderColor =
+        isDark ? AppleDarkColors.chevron : AppleLightColors.separator;
+    final chevronColor =
+        isDark ? AppleDarkColors.chevron : AppleLightColors.separator;
+    final pillFill =
+        isDark ? AppleDarkColors.systemFill : const Color(0x1F787880);
+    final pillTextColor =
+        isDark ? const Color(0xFFEBEBF5) : AppleLightColors.label;
+
     final isAcp = session.source == SessionSource.acp;
-    final badgeColor = isAcp ? colors.primary : const Color(0xFF5E5CE6);
     final pendingCount = session.pendingPermissions
         .where((p) => p.status == PermissionStatus.pending)
         .length;
 
     final stateColor = switch (session.state) {
-      SessionState.ready || SessionState.idle => const Color(0xFF34C759),
-      SessionState.running || SessionState.connecting => colors.primary,
-      SessionState.awaitingPermission => const Color(0xFFFF9F0A),
-      SessionState.error => colors.error,
-      SessionState.closed => colors.outline,
+      SessionState.ready || SessionState.idle =>
+        isDark ? AppleDarkColors.systemGreen : AppleLightColors.systemGreen,
+      SessionState.running || SessionState.connecting =>
+        isDark ? AppleDarkColors.accent : AppleLightColors.accent,
+      SessionState.awaitingPermission =>
+        isDark ? AppleDarkColors.systemOrange : AppleLightColors.systemOrange,
+      SessionState.error =>
+        isDark ? AppleDarkColors.systemRed : AppleLightColors.systemRed,
+      SessionState.closed =>
+        isDark ? AppleDarkColors.chevron : AppleLightColors.tertiaryLabel,
     };
+
+    final rowRadius = BorderRadius.vertical(
+      top: isFirst ? const Radius.circular(10) : Radius.zero,
+      bottom: isLast ? const Radius.circular(10) : Radius.zero,
+    );
 
     return ApplePressScale(
       child: Material(
-        color: selected
-            ? colors.primaryContainer.withValues(alpha: 0.65)
-            : colors.surfaceContainerLow,
-        borderRadius: BorderRadius.circular(14),
+        color: selected ? selectedColor : cardColor,
+        shape: RoundedRectangleBorder(
+          borderRadius: rowRadius,
+          side: selected
+              ? BorderSide(color: selectedBorderColor, width: 0.5)
+              : BorderSide.none,
+        ),
+        clipBehavior: Clip.antiAlias,
         child: InkWell(
-          borderRadius: BorderRadius.circular(14),
+          borderRadius: rowRadius,
           onTap: onTap,
           child: Padding(
-            padding: const EdgeInsets.all(12),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                Row(
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 3,
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 3,
+                            ),
+                            decoration: BoxDecoration(
+                              color: pillFill,
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: Text(
+                              isAcp ? 'ACP' : 'Desktop',
+                              style: AppleTypography.badge(
+                                context,
+                                color: pillTextColor,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Container(
+                            width: 8,
+                            height: 8,
+                            decoration: BoxDecoration(
+                              color: stateColor,
+                              shape: BoxShape.circle,
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              session.state.wireName.replaceAll('_', ' '),
+                              style: AppleTypography.caption(
+                                context,
+                                color: secondaryLabelColor,
+                              ),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          if (pendingCount > 0)
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: isDark
+                                    ? AppleDarkColors.systemOrange
+                                    : AppleLightColors.systemOrange,
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                              child: Text(
+                                '$pendingCount',
+                                style: AppleTypography.badge(
+                                  context,
+                                  color: Colors.black,
+                                ),
+                              ),
+                            ),
+                        ],
                       ),
-                      decoration: BoxDecoration(
-                        color: badgeColor.withValues(alpha: 0.14),
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                      child: Text(
-                        isAcp ? 'ACP' : 'Desktop',
-                        style: AppleTypography.badge(
-                          context,
-                          color: badgeColor,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Container(
-                      width: 8,
-                      height: 8,
-                      decoration: BoxDecoration(
-                        color: stateColor,
-                        shape: BoxShape.circle,
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        session.state.wireName.replaceAll('_', ' '),
-                        style: AppleTypography.caption(
-                          context,
-                          color: colors.onSurfaceVariant,
-                        ),
+                      const SizedBox(height: 8),
+                      Text(
+                        session.title.isNotEmpty
+                            ? session.title
+                            : session.sessionId,
+                        maxLines: 1,
                         overflow: TextOverflow.ellipsis,
+                        style: AppleTypography.titleMedium(
+                          context,
+                          color: labelColor,
+                        ),
                       ),
-                    ),
-                    if (pendingCount > 0)
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 7,
-                          vertical: 2,
-                        ),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFFF9F0A),
-                          borderRadius: BorderRadius.circular(999),
-                        ),
-                        child: Text(
-                          '$pendingCount',
-                          style: AppleTypography.badge(
+                      if (session.cwd != null && session.cwd!.isNotEmpty) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          session.cwd!,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: AppleTypography.caption(
                             context,
-                            color: Colors.black,
+                            color: secondaryLabelColor,
                           ),
                         ),
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  session.title.isNotEmpty
-                      ? session.title
-                      : session.sessionId,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: AppleTypography.titleMedium(context),
-                ),
-                if (session.cwd != null && session.cwd!.isNotEmpty) ...[
-                  const SizedBox(height: 2),
-                  Text(
-                    session.cwd!,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: AppleTypography.caption(
-                      context,
-                      color: colors.onSurfaceVariant,
-                    ),
+                      ],
+                    ],
                   ),
-                ],
+                ),
+                const SizedBox(width: 8),
+                Icon(
+                  CupertinoIcons.chevron_right,
+                  size: 16,
+                  color: chevronColor,
+                ),
               ],
             ),
           ),

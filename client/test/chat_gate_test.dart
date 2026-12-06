@@ -131,6 +131,21 @@ class _FakeBridgeSocket implements BridgeSocket {
   ReplayResetHandler? get onReplayReset => null;
 
   @override
+  void Function(String epoch)? get onEpochChanged => null;
+
+  @override
+  String? get currentEpoch => null;
+
+  @override
+  Stream<String> get epochChanges => const Stream<String>.empty();
+
+  @override
+  bool get hasSubscription => subscriptions.isNotEmpty;
+
+  @override
+  void resetAllSeq() {}
+
+  @override
   ConnectionPhase get phase => _phase;
 
   @override

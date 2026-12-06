@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any
 
-from fastapi import WebSocket
+from fastapi import WebSocket, status
 
 from bridge.models import (
     SessionView,
@@ -23,17 +26,23 @@ class _ClientState:
     session_id: str | None = None
     min_live_seq: int = 0
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    last_seen: float = 0.0
 
 
 class WsHub:
     """Manages authenticated WebSocket connections, session subscriptions, and dedup."""
 
-    def __init__(self, max_dedup_ids: int = 2048) -> None:
+    def __init__(
+        self,
+        max_dedup_ids: int = 2048,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
         if max_dedup_ids < 1:
             raise ValueError(f"max_dedup_ids must be >= 1, got {max_dedup_ids}.")
         self._clients: dict[WebSocket, _ClientState] = {}
         self._seen_msg_ids: OrderedDict[str, None] = OrderedDict()
         self._max_dedup_ids = max_dedup_ids
+        self._clock = clock or time.monotonic
 
     @property
     def client_count(self) -> int:
@@ -42,11 +51,76 @@ class WsHub:
 
     def register(self, ws: WebSocket) -> None:
         """Register an authenticated WebSocket client (initially global-sync only)."""
-        self._clients[ws] = _ClientState(ws=ws)
+        self._clients[ws] = _ClientState(ws=ws, last_seen=self._clock())
 
     def unregister(self, ws: WebSocket) -> None:
         """Remove a WebSocket client from active subscriptions."""
         self._clients.pop(ws, None)
+
+    def mark_seen(self, ws: WebSocket) -> None:
+        """Record client activity timestamp to extend the WebSocket heartbeat deadline."""
+        client = self._clients.get(ws)
+        if client is not None:
+            client.last_seen = self._clock()
+
+    async def send_json(self, ws: WebSocket, payload: dict[str, Any]) -> bool:
+        """Send a JSON frame to a registered WebSocket client under its send lock."""
+        client = self._clients.get(ws)
+        if client is None:
+            return False
+        async with client.send_lock:
+            if ws not in self._clients:
+                return False
+            with contextlib.suppress(Exception):
+                await ws.send_json(payload)
+                return True
+            self.unregister(ws)
+            return False
+
+    async def send_ping(self, ws: WebSocket) -> bool:
+        """Send a protocol v1 keepalive ping frame to a registered client."""
+        return await self.send_json(ws, {"v": 1, "type": "ping"})
+
+    async def run_heartbeat(
+        self,
+        ws: WebSocket,
+        *,
+        ping_interval_s: float,
+        pong_timeout_s: float,
+    ) -> None:
+        """Send periodic keepalive pings and close silent sockets cleanly with 1001."""
+        if ping_interval_s <= 0 and pong_timeout_s <= 0:
+            return
+
+        now = self._clock()
+        next_ping_at = now + ping_interval_s if ping_interval_s > 0 else float("inf")
+
+        while True:
+            client = self._clients.get(ws)
+            if client is None:
+                return
+
+            now = self._clock()
+            timeout_at = (
+                client.last_seen + pong_timeout_s if pong_timeout_s > 0 else float("inf")
+            )
+            if now >= timeout_at:
+                async with client.send_lock:
+                    if ws not in self._clients:
+                        return
+                    self.unregister(ws)
+                    with contextlib.suppress(Exception):
+                        await ws.close(code=status.WS_1001_GOING_AWAY)
+                return
+
+            if now >= next_ping_at:
+                if not await self.send_ping(ws):
+                    return
+                next_ping_at = self._clock() + ping_interval_s
+                continue
+
+            wake_at = min(next_ping_at, timeout_at)
+            await asyncio.sleep(max(0.001, wake_at - now))
 
     def check_and_record_msg_id(self, client_msg_id: str) -> bool:
         """Record `client_msg_id` if unseen; return False if it is a duplicate."""

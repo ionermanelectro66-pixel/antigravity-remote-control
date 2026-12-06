@@ -194,6 +194,8 @@ def _make_test_env(
     config = BridgeConfig(
         allowed_workspaces=[allowed_dir],
         token_file=tmp_path / ".bridge_token",
+        devices_file=tmp_path / ".bridge_devices.json",
+        audit_log_file=tmp_path / ".bridge_audit.jsonl",
         ring_buffer_size=ring_buffer_size,
     )
     registry = SessionRegistry()
@@ -310,6 +312,12 @@ def test_create_acp_session_rejects_path_escape(tmp_path: Path) -> None:
         assert len(supervisor.spawn_calls) == 1
 
 
+def _assert_auth_ok(ack: dict[str, Any]) -> None:
+    assert ack["v"] == 1
+    assert ack["type"] == "auth_ok"
+    assert isinstance(ack.get("epoch"), str) and ack["epoch"]
+
+
 def test_ws_first_frame_auth_rejects_bad_token_and_timeout(tmp_path: Path) -> None:
     config, registry, ring_buffer, ws_hub, supervisor, desktop_hub, token = _make_test_env(tmp_path)
     app = create_app(
@@ -347,7 +355,7 @@ def test_ws_first_frame_auth_rejects_bad_token_and_timeout(tmp_path: Path) -> No
         with client.websocket_connect("/v1/ws") as ws:
             ws.send_json({"v": 1, "type": "auth", "token": token})
             ack = ws.receive_json()
-            assert ack == {"v": 1, "type": "auth_ok"}
+            _assert_auth_ok(ack)
 
 
 def test_ws_subscribe_replay_and_eviction_reset(tmp_path: Path) -> None:
@@ -383,7 +391,7 @@ def test_ws_subscribe_replay_and_eviction_reset(tmp_path: Path) -> None:
     with TestClient(app) as client:
         with client.websocket_connect("/v1/ws") as ws:
             ws.send_json({"v": 1, "type": "auth", "token": token})
-            assert ws.receive_json() == {"v": 1, "type": "auth_ok"}
+            _assert_auth_ok(ws.receive_json())
 
             ws.send_json({"v": 1, "type": "subscribe", "session_id": "acp:s1", "last_seq": 1})
             ev2 = ws.receive_json()
@@ -407,7 +415,7 @@ def test_ws_subscribe_replay_and_eviction_reset(tmp_path: Path) -> None:
 
         with client.websocket_connect("/v1/ws") as ws:
             ws.send_json({"v": 1, "type": "auth", "token": token})
-            assert ws.receive_json() == {"v": 1, "type": "auth_ok"}
+            _assert_auth_ok(ws.receive_json())
 
             ws.send_json({"v": 1, "type": "subscribe", "session_id": "acp:s1", "last_seq": 1})
             reset_msg = ws.receive_json()
@@ -456,7 +464,7 @@ def test_ws_permission_response_dedup(tmp_path: Path) -> None:
 
         with client.websocket_connect("/v1/ws") as ws:
             ws.send_json({"v": 1, "type": "auth", "token": token})
-            assert ws.receive_json() == {"v": 1, "type": "auth_ok"}
+            _assert_auth_ok(ws.receive_json())
             ws.send_json({"v": 1, "type": "subscribe", "session_id": session_id, "last_seq": 0})
             assert ws.receive_json()["type"] == "replay_complete"
 
@@ -563,7 +571,7 @@ def test_prompt_cancel_close_and_desktop_sync(tmp_path: Path) -> None:
 
         with client.websocket_connect("/v1/ws") as ws:
             ws.send_json({"v": 1, "type": "auth", "token": token})
-            assert ws.receive_json() == {"v": 1, "type": "auth_ok"}
+            _assert_auth_ok(ws.receive_json())
             ws.send_json({"v": 1, "type": "subscribe", "session_id": acp_id, "last_seq": 0})
             assert ws.receive_json()["type"] == "replay_complete"
 
@@ -622,7 +630,7 @@ def test_ws_input_cancel_and_background_desktop_sync(tmp_path: Path) -> None:
 
         with client.websocket_connect("/v1/ws") as ws:
             ws.send_json({"v": 1, "type": "auth", "token": token})
-            assert ws.receive_json() == {"v": 1, "type": "auth_ok"}
+            _assert_auth_ok(ws.receive_json())
             ws.send_json({"v": 1, "type": "subscribe", "session_id": acp_id, "last_seq": 0})
             assert ws.receive_json()["type"] == "replay_complete"
 
