@@ -1,5 +1,12 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:antigravity_remote_client/data/bridge_client.dart';
 import 'package:antigravity_remote_client/domain/models.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 
 void main() {
   group('PairingConfig.fromPairingUri', () {
@@ -293,6 +300,314 @@ void main() {
       expect(complete.eventType, ChatEventType.replayComplete);
       expect(complete.sessionId, 'acp:1');
       expect(complete.pendingPermissions, isEmpty);
+    });
+  });
+
+  group('PairingUriPayload v1 and v2 parsing', () {
+    test('parses v2 TLS pairing URI and defaults port to 443 when tls=1', () {
+      final payload = PairingUriPayload.parse(
+        'antigravity-rc://pair?v=2&host=pc.ts.net&tls=1&code=xyz',
+      );
+
+      expect(payload.version, PairingUriVersion.v2);
+      expect(payload.host, 'pc.ts.net');
+      expect(payload.port, 443);
+      expect(payload.useTls, isTrue);
+      expect(payload.code, 'xyz');
+      expect(payload.token, isNull);
+      expect(payload.expiresAt, isNull);
+    });
+
+    test('parses v2 URI with explicit port and exp timestamp', () {
+      final payload = PairingUriPayload.parse(
+        'antigravity-rc://pair?v=2&host=100.64.10.2&port=8787&tls=0&code=one-time-code&exp=1796540000',
+      );
+
+      expect(payload.version, PairingUriVersion.v2);
+      expect(payload.host, '100.64.10.2');
+      expect(payload.port, 8787);
+      expect(payload.useTls, isFalse);
+      expect(payload.code, 'one-time-code');
+      expect(
+        payload.expiresAt,
+        DateTime.fromMillisecondsSinceEpoch(1796540000 * 1000, isUtc: true),
+      );
+    });
+
+    test('parses v1 pairing URI with optional tls=1', () {
+      final payload = PairingUriPayload.parse(
+        'antigravity-rc://pair?host=pc.ts.net&tls=1&token=static-tok',
+      );
+
+      expect(payload.version, PairingUriVersion.v1);
+      expect(payload.host, 'pc.ts.net');
+      expect(payload.port, 443);
+      expect(payload.useTls, isTrue);
+      expect(payload.token, 'static-tok');
+      expect(payload.code, isNull);
+    });
+
+    test('rejects invalid v2 URIs and unsupported versions', () {
+      const invalid = [
+        'antigravity-rc://pair?v=2&host=pc.ts.net&tls=1',
+        'antigravity-rc://pair?v=2&host=pc.ts.net&tls=1&code=',
+        'antigravity-rc://pair?v=3&host=pc.ts.net&code=xyz',
+        'antigravity-rc://pair?v=2&host=pc.ts.net&tls=maybe&code=xyz',
+        'antigravity-rc://pair?v=2&host=pc.ts.net&code=xyz&exp=notanumber',
+      ];
+      for (final raw in invalid) {
+        expect(
+          () => PairingUriPayload.parse(raw),
+          throwsFormatException,
+          reason: 'Expected FormatException for "$raw"',
+        );
+      }
+    });
+  });
+
+  group('PairingConfig v2 TLS and JSON compatibility', () {
+    test('toPairingUri includes tls=1 and round-trips useTls via fromPairingUri', () {
+      const config = PairingConfig(
+        host: 'pc.ts.net',
+        port: 8787,
+        token: 'tok',
+        useTls: true,
+      );
+
+      final uri = config.toPairingUri();
+      expect(uri, contains('tls=1'));
+      expect(config.httpBaseUri, Uri.parse('https://pc.ts.net:8787'));
+      expect(config.wsUri, Uri.parse('wss://pc.ts.net:8787/v1/ws'));
+
+      final parsed = PairingConfig.fromPairingUri(uri);
+      expect(parsed.host, 'pc.ts.net');
+      expect(parsed.port, 8787);
+      expect(parsed.token, 'tok');
+      expect(parsed.useTls, isTrue);
+    });
+
+    test('fromPairingUri defaults port to 443 when tls=1 and port omitted', () {
+      final parsed = PairingConfig.fromPairingUri(
+        'antigravity-rc://pair?host=pc.ts.net&tls=1&token=tok',
+      );
+      expect(parsed.port, 443);
+      expect(parsed.useTls, isTrue);
+    });
+
+    test('fromPairingUri rejects v2 code-only URI without token', () {
+      expect(
+        () => PairingConfig.fromPairingUri(
+          'antigravity-rc://pair?v=2&host=pc.ts.net&tls=1&code=xyz',
+        ),
+        throwsFormatException,
+      );
+    });
+
+    test('fromJson reads legacy v1 JSON without device_id or last_epoch', () {
+      final config = PairingConfig.fromJson({
+        'host': '192.168.1.42',
+        'port': 8787,
+        'token': 'legacy-tok',
+      });
+
+      expect(config.host, '192.168.1.42');
+      expect(config.port, 8787);
+      expect(config.token, 'legacy-tok');
+      expect(config.useTls, isFalse);
+      expect(config.deviceId, isNull);
+      expect(config.lastEpoch, isNull);
+    });
+
+    test('toJson and fromJson round-trip device_id and last_epoch', () {
+      const config = PairingConfig(
+        host: 'pc.ts.net',
+        port: 443,
+        token: 'dev-tok',
+        useTls: true,
+        deviceId: 'dev-123',
+        lastEpoch: 'ep-abc',
+      );
+
+      final roundTripped = PairingConfig.fromJson(config.toJson());
+      expect(roundTripped, config);
+      expect(roundTripped.deviceId, 'dev-123');
+      expect(roundTripped.lastEpoch, 'ep-abc');
+    });
+  });
+
+  group('exchangePairingCode and reachability diagnostics', () {
+    test('exchanges one-time code for per-device PairingConfig via POST /v1/pair', () async {
+      late Uri capturedUrl;
+      late Map<String, String> capturedHeaders;
+      late Map<String, dynamic> capturedBody;
+
+      final mockClient = MockClient((request) async {
+        capturedUrl = request.url;
+        capturedHeaders = request.headers;
+        capturedBody = jsonDecode(request.body) as Map<String, dynamic>;
+        return http.Response(
+          jsonEncode({
+            'device_id': 'dev-uuid-1',
+            'token': 'device-bearer-token',
+            'expires_at': null,
+            'scopes': ['read', 'exec', 'approve'],
+          }),
+          200,
+        );
+      });
+
+      final config = await exchangePairingCode(
+        host: 'pc.ts.net',
+        port: 443,
+        useTls: true,
+        code: 'code-xyz',
+        deviceName: 'iPad Pro',
+        httpClient: mockClient,
+      );
+
+      expect(capturedUrl.scheme, 'https');
+      expect(capturedUrl.host, 'pc.ts.net');
+      expect(capturedUrl.path, '/v1/pair');
+      expect(capturedUrl.queryParameters, isEmpty);
+      expect(capturedHeaders.containsKey('Authorization'), isFalse);
+      expect(capturedBody, {
+        'code': 'code-xyz',
+        'device_name': 'iPad Pro',
+        'platform': 'ipados',
+      });
+
+      expect(config.host, 'pc.ts.net');
+      expect(config.port, 443);
+      expect(config.useTls, isTrue);
+      expect(config.token, 'device-bearer-token');
+      expect(config.deviceId, 'dev-uuid-1');
+    });
+
+    test('exchangePairingCode maps 401 to UnauthorizedException and 429 to BridgeApiException', () async {
+      final client401 = MockClient(
+        (_) async => http.Response('{"detail":"Invalid or expired"}', 401),
+      );
+      await expectLater(
+        () => exchangePairingCode(
+          host: 'pc.ts.net',
+          port: 443,
+          useTls: true,
+          code: 'bad',
+          deviceName: 'iPad',
+          httpClient: client401,
+        ),
+        throwsA(isA<UnauthorizedException>()),
+      );
+
+      final client429 = MockClient(
+        (_) async => http.Response('{"detail":"Rate limited"}', 429),
+      );
+      await expectLater(
+        () => exchangePairingCode(
+          host: 'pc.ts.net',
+          port: 443,
+          useTls: true,
+          code: 'bad',
+          deviceName: 'iPad',
+          httpClient: client429,
+        ),
+        throwsA(
+          isA<BridgeApiException>().having((e) => e.statusCode, 'statusCode', 429),
+        ),
+      );
+    });
+
+    test('distinguishes Tailscale (*.ts.net and 100.64.0.0/10), TLS, and local Wi-Fi errors', () async {
+      final tsDomainClient = BridgeRestClient(
+        config: const PairingConfig(
+          host: 'my-pc.tail1234.ts.net',
+          port: 443,
+          token: 'tok',
+          useTls: true,
+        ),
+        httpClient: MockClient(
+          (_) async => throw const SocketException('Network unreachable'),
+        ),
+      );
+      await expectLater(
+        tsDomainClient.health,
+        throwsA(
+          isA<LocalNetworkException>().having(
+            (e) => e.message.toLowerCase(),
+            'message',
+            contains('tailscale'),
+          ),
+        ),
+      );
+
+      final tsIpClient = BridgeRestClient(
+        config: const PairingConfig(
+          host: '100.64.12.5',
+          port: 8787,
+          token: 'tok',
+          useTls: false,
+        ),
+        httpClient: MockClient(
+          (_) async => throw TimeoutException('timed out'),
+        ),
+      );
+      await expectLater(
+        tsIpClient.health,
+        throwsA(
+          isA<LocalNetworkException>().having(
+            (e) => e.message.toLowerCase(),
+            'message',
+            contains('tailscale'),
+          ),
+        ),
+      );
+
+      final tlsClient = BridgeRestClient(
+        config: const PairingConfig(
+          host: 'bridge.example.com',
+          port: 443,
+          token: 'tok',
+          useTls: true,
+        ),
+        httpClient: MockClient(
+          (_) async => throw const HandshakeException('CERTIFICATE_VERIFY_FAILED'),
+        ),
+      );
+      await expectLater(
+        tlsClient.health,
+        throwsA(
+          isA<LocalNetworkException>().having(
+            (e) => e.message.toLowerCase(),
+            'message',
+            allOf(contains('tls'), contains('certificate')),
+          ),
+        ),
+      );
+
+      final lanClient = BridgeRestClient(
+        config: const PairingConfig(
+          host: '192.168.1.42',
+          port: 8787,
+          token: 'tok',
+          useTls: false,
+        ),
+        httpClient: MockClient(
+          (_) async => throw const SocketException('Connection refused'),
+        ),
+      );
+      await expectLater(
+        lanClient.health,
+        throwsA(
+          isA<LocalNetworkException>().having(
+            (e) => e.message.toLowerCase(),
+            'message',
+            allOf(
+              contains('wi-fi'),
+              isNot(contains('tailscale')),
+            ),
+          ),
+        ),
+      );
     });
   });
 }

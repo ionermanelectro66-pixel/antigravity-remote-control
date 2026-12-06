@@ -100,19 +100,162 @@ enum PermissionStatus {
   }
 }
 
-/// Connection configuration parsed from a QR pairing URI or manual entry.
+/// Version of an `antigravity-rc://pair` QR URI payload.
+enum PairingUriVersion { v1, v2 }
+
+/// Parsed payload from an `antigravity-rc://pair?...` QR code or deep link.
+class PairingUriPayload {
+  const PairingUriPayload({
+    required this.version,
+    required this.host,
+    required this.port,
+    required this.useTls,
+    this.token,
+    this.code,
+    this.expiresAt,
+  });
+
+  final PairingUriVersion version;
+  final String host;
+  final int port;
+  final bool useTls;
+  final String? token;
+  final String? code;
+  final DateTime? expiresAt;
+
+  /// Parses a `v1` (static token) or `v2` (one-time code) pairing URI.
+  factory PairingUriPayload.parse(String raw) {
+    final Uri uri;
+    try {
+      uri = Uri.parse(raw.trim());
+    } on FormatException {
+      throw const FormatException('Invalid pairing URI syntax');
+    }
+
+    if (uri.scheme != AppConfig.pairingScheme) {
+      throw FormatException('Invalid pairing URI scheme: ${uri.scheme}');
+    }
+    if (uri.host != AppConfig.pairingHost) {
+      throw FormatException('Invalid pairing URI action: ${uri.host}');
+    }
+
+    final host = uri.queryParameters['host']?.trim() ?? '';
+    if (host.isEmpty) {
+      throw const FormatException('Missing host in pairing URI');
+    }
+
+    final tlsRaw = uri.queryParameters['tls']?.trim().toLowerCase();
+    final bool useTls;
+    if (tlsRaw == null || tlsRaw.isEmpty || tlsRaw == '0' || tlsRaw == 'false') {
+      useTls = false;
+    } else if (tlsRaw == '1' || tlsRaw == 'true') {
+      useTls = true;
+    } else {
+      throw FormatException('Invalid tls flag in pairing URI: $tlsRaw');
+    }
+
+    final portRaw = uri.queryParameters['port']?.trim();
+    final int port;
+    if (portRaw == null || portRaw.isEmpty) {
+      port = useTls ? 443 : AppConfig.defaultPort;
+    } else {
+      final parsed = int.tryParse(portRaw);
+      if (parsed == null || parsed < 1 || parsed > 65535) {
+        throw FormatException('Invalid port in pairing URI: $portRaw');
+      }
+      port = parsed;
+    }
+
+    final versionRaw = uri.queryParameters['v']?.trim();
+    final PairingUriVersion version;
+    if (versionRaw == null || versionRaw.isEmpty || versionRaw == '1') {
+      version = PairingUriVersion.v1;
+    } else if (versionRaw == '2') {
+      version = PairingUriVersion.v2;
+    } else {
+      throw FormatException('Unsupported pairing URI version: $versionRaw');
+    }
+
+    if (version == PairingUriVersion.v2) {
+      final code = uri.queryParameters['code']?.trim() ?? '';
+      if (code.isEmpty) {
+        throw const FormatException('Missing code in v2 pairing URI');
+      }
+
+      DateTime? expiresAt;
+      final expRaw = uri.queryParameters['exp']?.trim();
+      if (expRaw != null && expRaw.isNotEmpty) {
+        final expSeconds = int.tryParse(expRaw);
+        if (expSeconds == null || expSeconds < 0) {
+          throw FormatException('Invalid exp timestamp in pairing URI: $expRaw');
+        }
+        expiresAt = DateTime.fromMillisecondsSinceEpoch(
+          expSeconds * 1000,
+          isUtc: true,
+        );
+      }
+
+      return PairingUriPayload(
+        version: PairingUriVersion.v2,
+        host: host,
+        port: port,
+        useTls: useTls,
+        code: code,
+        expiresAt: expiresAt,
+      );
+    }
+
+    final token = uri.queryParameters['token']?.trim() ?? '';
+    if (token.isEmpty) {
+      throw const FormatException('Missing token in pairing URI');
+    }
+
+    return PairingUriPayload(
+      version: PairingUriVersion.v1,
+      host: host,
+      port: port,
+      useTls: useTls,
+      token: token,
+    );
+  }
+}
+
+/// Connection configuration parsed from a QR pairing URI, code exchange, or manual entry.
 class PairingConfig {
   const PairingConfig({
     required this.host,
     required this.port,
     required this.token,
     this.useTls = false,
+    this.deviceId,
+    this.lastEpoch,
   });
 
   final String host;
   final int port;
   final String token;
   final bool useTls;
+  final String? deviceId;
+  final String? lastEpoch;
+
+  /// Returns a copy of this configuration with the specified fields updated.
+  PairingConfig copyWith({
+    String? host,
+    int? port,
+    String? token,
+    bool? useTls,
+    String? deviceId,
+    String? lastEpoch,
+  }) {
+    return PairingConfig(
+      host: host ?? this.host,
+      port: port ?? this.port,
+      token: token ?? this.token,
+      useTls: useTls ?? this.useTls,
+      deviceId: deviceId ?? this.deviceId,
+      lastEpoch: lastEpoch ?? this.lastEpoch,
+    );
+  }
 
   /// Base HTTP(S) URI for REST calls.
   Uri get httpBaseUri => Uri(
@@ -137,50 +280,26 @@ class PairingConfig {
       queryParameters: {
         'host': host,
         'port': port.toString(),
+        'tls': useTls ? '1' : '0',
         'token': token,
       },
     ).toString();
   }
 
-  /// Parses and validates an `antigravity-rc://pair?host=...&port=...&token=...` URI.
+  /// Parses and validates a `v1` `antigravity-rc://pair?host=...&port=...&token=...` URI.
   factory PairingConfig.fromPairingUri(String raw) {
-    final Uri uri;
-    try {
-      uri = Uri.parse(raw.trim());
-    } on FormatException {
-      throw const FormatException('Invalid pairing URI syntax');
+    final payload = PairingUriPayload.parse(raw);
+    if (payload.version == PairingUriVersion.v2 || payload.token == null) {
+      throw const FormatException(
+        'v2 pairing URI requires code exchange via /v1/pair',
+      );
     }
-
-    if (uri.scheme != AppConfig.pairingScheme) {
-      throw FormatException('Invalid pairing URI scheme: ${uri.scheme}');
-    }
-    if (uri.host != AppConfig.pairingHost) {
-      throw FormatException('Invalid pairing URI action: ${uri.host}');
-    }
-
-    final host = uri.queryParameters['host']?.trim() ?? '';
-    if (host.isEmpty) {
-      throw const FormatException('Missing host in pairing URI');
-    }
-
-    final token = uri.queryParameters['token']?.trim() ?? '';
-    if (token.isEmpty) {
-      throw const FormatException('Missing token in pairing URI');
-    }
-
-    final portRaw = uri.queryParameters['port'];
-    final int port;
-    if (portRaw == null || portRaw.trim().isEmpty) {
-      port = AppConfig.defaultPort;
-    } else {
-      final parsed = int.tryParse(portRaw.trim());
-      if (parsed == null || parsed < 1 || parsed > 65535) {
-        throw FormatException('Invalid port in pairing URI: $portRaw');
-      }
-      port = parsed;
-    }
-
-    return PairingConfig(host: host, port: port, token: token);
+    return PairingConfig(
+      host: payload.host,
+      port: payload.port,
+      token: payload.token!,
+      useTls: payload.useTls,
+    );
   }
 
   factory PairingConfig.fromJson(Map<String, dynamic> json) {
@@ -188,6 +307,8 @@ class PairingConfig {
     final port = (json['port'] as num?)?.toInt() ?? AppConfig.defaultPort;
     final token = (json['token'] as String?)?.trim() ?? '';
     final useTls = json['use_tls'] as bool? ?? false;
+    final rawDeviceId = (json['device_id'] as String?)?.trim();
+    final rawLastEpoch = (json['last_epoch'] as String?)?.trim();
     if (host.isEmpty || token.isEmpty || port < 1 || port > 65535) {
       throw const FormatException('Invalid stored PairingConfig JSON');
     }
@@ -196,6 +317,9 @@ class PairingConfig {
       port: port,
       token: token,
       useTls: useTls,
+      deviceId: (rawDeviceId == null || rawDeviceId.isEmpty) ? null : rawDeviceId,
+      lastEpoch:
+          (rawLastEpoch == null || rawLastEpoch.isEmpty) ? null : rawLastEpoch,
     );
   }
 
@@ -204,6 +328,8 @@ class PairingConfig {
         'port': port,
         'token': token,
         'use_tls': useTls,
+        if (deviceId != null) 'device_id': deviceId,
+        if (lastEpoch != null) 'last_epoch': lastEpoch,
       };
 
   String toJsonString() => jsonEncode(toJson());
@@ -216,10 +342,13 @@ class PairingConfig {
           host == other.host &&
           port == other.port &&
           token == other.token &&
-          useTls == other.useTls;
+          useTls == other.useTls &&
+          deviceId == other.deviceId &&
+          lastEpoch == other.lastEpoch;
 
   @override
-  int get hashCode => Object.hash(host, port, token, useTls);
+  int get hashCode =>
+      Object.hash(host, port, token, useTls, deviceId, lastEpoch);
 }
 
 /// Interactive tool-execution permission gate requested by an ACP session.
