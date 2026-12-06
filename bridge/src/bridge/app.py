@@ -678,28 +678,32 @@ def create_app(
             )
             if not await hub.send_json(ws, auth_ok.model_dump(mode="json", exclude_none=True)):
                 return
-            heartbeat_task = asyncio.create_task(
-                hub.run_heartbeat(
-                    ws,
-                    ping_interval_s=cfg.ws_ping_interval_s,
-                    pong_timeout_s=cfg.ws_pong_timeout_s,
+            if cfg.ws_ping_interval_s > 0 or cfg.ws_pong_timeout_s > 0:
+                heartbeat_task = asyncio.create_task(
+                    hub.run_heartbeat(
+                        ws,
+                        ping_interval_s=cfg.ws_ping_interval_s,
+                        pong_timeout_s=cfg.ws_pong_timeout_s,
+                    )
                 )
-            )
 
             while True:
                 if not _is_ws_subject_active():
                     with contextlib.suppress(Exception):
                         await ws.close(code=status.WS_1008_POLICY_VIOLATION)
                     break
-                receive_task = asyncio.create_task(ws.receive_text())
-                done, _ = await asyncio.wait(
-                    {receive_task, heartbeat_task},
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if heartbeat_task in done:
-                    break
-                raw_msg = await receive_task
-                receive_task = None
+                if heartbeat_task is None:
+                    raw_msg = await ws.receive_text()
+                else:
+                    receive_task = asyncio.create_task(ws.receive_text())
+                    done, _ = await asyncio.wait(
+                        {receive_task, heartbeat_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if heartbeat_task in done:
+                        break
+                    raw_msg = await receive_task
+                    receive_task = None
                 hub.mark_seen(ws)
                 if not _is_ws_subject_active():
                     with contextlib.suppress(Exception):
@@ -712,6 +716,8 @@ def create_app(
                     msg_type = payload.get("type")
 
                     if msg_type == "pong":
+                        if payload.get("v") != 1:
+                            raise ValueError("Unsupported protocol version in pong frame.")
                         continue
                     if msg_type == "subscribe":
                         sub_msg = WsSubscribeMessage.model_validate(payload)

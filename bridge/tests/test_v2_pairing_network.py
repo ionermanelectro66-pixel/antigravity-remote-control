@@ -794,6 +794,17 @@ def test_ensure_tailscale_tls_certs(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         ]
     ]
 
+    # Empty 0-byte cert/key files with exit code 0 must be rejected
+    zero_dir = tmp_path / ".zero_certs"
+
+    def _cert_empty_files(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        Path(cmd[cmd.index("--cert-file") + 1]).write_text("", encoding="utf-8")
+        Path(cmd[cmd.index("--key-file") + 1]).write_text("", encoding="utf-8")
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _cert_empty_files)
+    assert ensure_tailscale_tls_certs("pc.tail.ts.net", zero_dir) is None
+
     empty_dir = tmp_path / ".empty_certs"
     monkeypatch.setattr(
         subprocess,
@@ -888,6 +899,35 @@ def test_print_pairing_banner_v2_tls_and_public_host(
     assert qs_pub["port"] == ["443"]
     assert qs_pub["tls"] == ["1"]
     assert qs_pub["code"] == ["code-pub-1"]
+
+
+def test_print_pairing_banner_tailscale_offline_falls_back_to_loopback(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg = BridgeConfig(
+        token_file=tmp_path / ".bridge_token",
+        bind_mode="tailscale",
+        port=8787,
+    )
+    bridge_main.print_pairing_banner(
+        cfg,
+        "master-tok",
+        "192.168.1.40",
+        None,
+        pairing_code="code-offline-ts",
+        magicdns_host="stale.tail.ts.net",
+        listen_host="127.0.0.1",
+    )
+    out = capsys.readouterr().out
+    assert "Loopback Pairing URI:" in out
+    assert "Tailscale Pairing URI:" not in out
+    assert "stale.tail.ts.net" not in out
+    uris = re.findall(r"antigravity-rc://pair\?\S+", out)
+    assert len(uris) == 1
+    qs = parse_qs(urlparse(uris[0]).query)
+    assert qs["host"] == ["127.0.0.1"]
+    assert qs["code"] == ["code-offline-ts"]
 
 
 def test_main_shares_pairing_code_store_uvicorn_ssl_and_v1_fallback(
@@ -1039,3 +1079,53 @@ def test_ws_heartbeat_ping_pong_timeout_and_stripped_token(tmp_path: Path) -> No
             assert exc_info.value.code == 1001
 
     assert ws_hub.client_count == 0
+
+
+def test_ws_disabled_heartbeat_stays_connected_and_pong_requires_v1(tmp_path: Path) -> None:
+    allowed_dir = tmp_path / "allowed"
+    allowed_dir.mkdir(parents=True, exist_ok=True)
+    master_token = "master-secret-token-256bit"
+    config = BridgeConfig(
+        allowed_workspaces=[allowed_dir],
+        token_file=tmp_path / ".bridge_token",
+        devices_file=tmp_path / ".bridge_devices.json",
+        audit_log_file=tmp_path / ".bridge_audit.jsonl",
+        ws_ping_interval_s=0.0,
+        ws_pong_timeout_s=0.0,
+    )
+    registry = SessionRegistry()
+    session = registry.upsert_session(source="acp", native_id="no-hb", state="ready")
+    app = create_app(
+        config,
+        token=master_token,
+        registry=registry,
+        ring_buffer=EventRingBuffer(max_events=50),
+        ws_hub=WsHub(),
+        supervisor=_StubSupervisor(),
+        desktop_hub=_StubDesktopHub(),
+        pairing_codes=PairingCodeStore(),
+        device_store=DeviceTokenStore(config.devices_file),
+    )
+
+    with TestClient(app) as client, client.websocket_connect("/v1/ws") as ws:
+        ws.send_json({"v": 1, "type": "auth", "token": master_token})
+        assert ws.receive_json()["type"] == "auth_ok"
+
+        # Socket stays open and processes subscribe when heartbeat is disabled (0, 0)
+        ws.send_json(
+            {
+                "v": 1,
+                "type": "subscribe",
+                "session_id": session.session_id,
+                "last_seq": 0,
+            }
+        )
+        replay = ws.receive_json()
+        assert replay["type"] == "replay_complete"
+        assert replay["session_id"] == session.session_id
+
+        # Non-v1 pong is rejected with invalid_ws_frame rather than silently accepted
+        ws.send_json({"v": 2, "type": "pong"})
+        err = ws.receive_json()
+        assert err["type"] == "error"
+        assert err["data"]["code"] == "invalid_ws_frame"

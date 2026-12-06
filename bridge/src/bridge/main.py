@@ -131,7 +131,14 @@ def ensure_tailscale_tls_certs(dns_name: str, cert_dir: Path) -> tuple[Path, Pat
     except (OSError, subprocess.SubprocessError):
         proc = None
 
-    if proc is not None and proc.returncode == 0 and cert_file.is_file() and key_file.is_file():
+    if (
+        proc is not None
+        and proc.returncode == 0
+        and cert_file.is_file()
+        and key_file.is_file()
+        and cert_file.stat().st_size > 0
+        and key_file.stat().st_size > 0
+    ):
         return cert_file, key_file
 
     if (
@@ -202,7 +209,10 @@ def print_pairing_banner(
         targets.append(("LAN Pairing URI", lan_ip, config.port, local_tls))
 
     if config.bind_mode in {"auto", "tailscale"}:
-        ts_host = magicdns_host or (
+        effective_magicdns = (
+            magicdns_host if (config.bind_mode == "auto" or tailscale_ip is not None) else None
+        )
+        ts_host = effective_magicdns or (
             tailscale_ip
             if tailscale_ip and (config.bind_mode == "tailscale" or tailscale_ip != lan_ip)
             else None
