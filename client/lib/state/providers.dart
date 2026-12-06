@@ -219,7 +219,12 @@ class ConnectionNotifier extends Notifier<ConnectionStateModel> {
       unawaited(epochSub.cancel());
     });
 
-    Future.microtask(connect);
+    final scheduledGen = _generation;
+    Future.microtask(() {
+      if (_isActive && !_manuallyDisconnected && scheduledGen == _generation) {
+        unawaited(connect());
+      }
+    });
     return ConnectionStateModel(phase: socket.phase);
   }
 
@@ -262,13 +267,20 @@ class ConnectionNotifier extends Notifier<ConnectionStateModel> {
 
   Future<void> _persistLastEpoch(String epoch) async {
     final trimmed = epoch.trim();
-    if (trimmed.isEmpty) {
+    if (trimmed.isEmpty || !_isActive) {
+      return;
+    }
+    final inMemory = ref.read(pairingConfigProvider).value;
+    if (inMemory == null) {
       return;
     }
     try {
       final store = ref.read(pairingStoreProvider);
-      final base = await store.load() ?? ref.read(pairingConfigProvider).value;
-      if (base == null || base.lastEpoch == trimmed) {
+      final base = await store.load() ?? inMemory;
+      if (!_isActive || ref.read(pairingConfigProvider).value == null) {
+        return;
+      }
+      if (base.lastEpoch == trimmed) {
         return;
       }
       await store.save(base.copyWith(lastEpoch: trimmed));

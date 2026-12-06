@@ -81,6 +81,7 @@ class BridgeSocket {
   bool _hasSubscription = false;
   bool _disposed = false;
   int _msgCounter = 0;
+  int _connectAttempt = 0;
   Future<void> _processingChain = Future<void>.value();
 
   /// Current connection lifecycle phase.
@@ -131,12 +132,21 @@ class BridgeSocket {
       throw StateError('BridgeSocket has been disposed');
     }
 
+    final attempt = ++_connectAttempt;
     await _teardownChannel();
+    if (_disposed || attempt != _connectAttempt) {
+      throw StateError('WebSocket connection superseded or closed');
+    }
 
     _setPhase(ConnectionPhase.connecting);
 
+    StreamChannel<dynamic>? channel;
     try {
-      final channel = _channelFactory(config.wsUri, pingInterval);
+      channel = _channelFactory(config.wsUri, pingInterval);
+      if (_disposed || attempt != _connectAttempt) {
+        await channel.sink.close();
+        throw StateError('WebSocket connection superseded or closed');
+      }
       _channel = channel;
 
       final authCompleter = Completer<void>();
@@ -145,9 +155,17 @@ class BridgeSocket {
       if (channel is WebSocketChannel) {
         await channel.ready.timeout(authTimeout);
       }
+      if (!identical(_channel, channel) ||
+          _disposed ||
+          attempt != _connectAttempt) {
+        throw StateError('WebSocket connection superseded or closed');
+      }
 
       _subscription = channel.stream.listen(
         (raw) {
+          if (!identical(_channel, channel)) {
+            return;
+          }
           _processingChain = _processingChain
               .then((_) => _handleRawFrame(raw))
               .catchError((Object _, StackTrace _) {
@@ -159,7 +177,9 @@ class BridgeSocket {
           if (!authCompleter.isCompleted) {
             authCompleter.completeError(error, stackTrace);
           }
-          _setPhase(ConnectionPhase.error);
+          if (identical(_channel, channel)) {
+            _setPhase(ConnectionPhase.error);
+          }
         },
         onDone: () {
           if (!authCompleter.isCompleted) {
@@ -167,8 +187,9 @@ class BridgeSocket {
               StateError('WebSocket closed before auth_ok'),
             );
           }
-          if (_phase == ConnectionPhase.connected ||
-              _phase == ConnectionPhase.authenticating) {
+          if (identical(_channel, channel) &&
+              (_phase == ConnectionPhase.connected ||
+                  _phase == ConnectionPhase.authenticating)) {
             _setPhase(ConnectionPhase.disconnected);
           }
         },
@@ -182,10 +203,17 @@ class BridgeSocket {
       });
 
       await authCompleter.future.timeout(authTimeout);
+      if (!identical(_channel, channel) ||
+          _disposed ||
+          attempt != _connectAttempt) {
+        throw StateError('WebSocket connection superseded or closed');
+      }
       _setPhase(ConnectionPhase.connected);
     } catch (e) {
-      _setPhase(ConnectionPhase.error);
-      await _teardownChannel();
+      if (attempt == _connectAttempt && identical(_channel, channel)) {
+        _setPhase(ConnectionPhase.error);
+        await _teardownChannel();
+      }
       rethrow;
     }
   }
@@ -385,7 +413,13 @@ class BridgeSocket {
   }
 
   Future<void> _teardownChannel() async {
+    final authCompleter = _authCompleter;
     _authCompleter = null;
+    if (authCompleter != null && !authCompleter.isCompleted) {
+      authCompleter.completeError(
+        StateError('WebSocket connection superseded or closed'),
+      );
+    }
     _processingChain = Future<void>.value();
     final sub = _subscription;
     _subscription = null;
@@ -401,6 +435,7 @@ class BridgeSocket {
 
   /// Disconnects from the bridge without disposing controllers.
   Future<void> disconnect() async {
+    _connectAttempt += 1;
     await _teardownChannel();
     _setPhase(ConnectionPhase.disconnected);
   }
@@ -408,6 +443,7 @@ class BridgeSocket {
   /// Permanently closes the socket and its internal streams.
   Future<void> dispose() async {
     _disposed = true;
+    _connectAttempt += 1;
     await _teardownChannel();
     await _phaseController.close();
     await _eventsController.close();

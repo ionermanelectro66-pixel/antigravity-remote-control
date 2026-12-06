@@ -945,6 +945,173 @@ void main() {
         expect(restClient.listSessionsCallCount, 2);
       },
     );
+
+    test(
+      'superseded connect() waiting on auth_ok does not tear down replacement socket after authTimeout',
+      () async {
+        final peers = <_FakeServerPeer>[];
+        final socket = BridgeSocket(
+          config: testConfig,
+          authTimeout: const Duration(milliseconds: 50),
+          channelFactory: (uri, pingInterval) {
+            // Channel #1 stalls on auth_ok; channel #2 authenticates immediately.
+            final autoAuth = peers.isNotEmpty;
+            final peer = _FakeServerPeer(
+              uri,
+              autoAuth: autoAuth,
+              authEpoch: autoAuth ? 'ep-2' : null,
+            )..listen();
+            peers.add(peer);
+            return peer.clientChannel;
+          },
+        );
+        addTearDown(() async {
+          await socket.dispose();
+          for (final p in peers) {
+            await p.close();
+          }
+        });
+
+        // Start connect() #1, which stalls waiting for auth_ok on channel #1.
+        final connect1 = socket.connect();
+        await Future<void>.delayed(Duration.zero);
+        expect(peers, hasLength(1));
+
+        // Preempt with reconnect() (connect() #2 on channel #2), which succeeds.
+        final expectSupersededError = expectLater(
+          connect1,
+          throwsA(isA<StateError>()),
+        );
+        await socket.reconnect();
+        await expectSupersededError;
+
+        expect(peers, hasLength(2));
+        expect(socket.phase, ConnectionPhase.connected);
+
+        // Wait longer than authTimeout (50ms) to prove channel #1 does not
+        // time out and tear down or mark channel #2 as error.
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        expect(socket.phase, ConnectionPhase.connected);
+
+        // Verify channel #2 is still open and processing events.
+        socket.subscribe('acp:1', lastSeq: 0);
+        peers[1].sendJson({
+          'v': 1,
+          'seq': 1,
+          'session_id': 'acp:1',
+          'source': 'acp',
+          'type': 'stream_delta',
+          'data': {'text': 'still-alive'},
+        });
+        await Future<void>.delayed(Duration.zero);
+        expect(socket.lastSeqFor('acp:1'), 1);
+      },
+    );
+
+    test(
+      'initial build microtask does not override an immediate disconnect()',
+      () async {
+        var channelAttempts = 0;
+        final socket = BridgeSocket(
+          config: testConfig,
+          channelFactory: (uri, pingInterval) {
+            channelAttempts += 1;
+            final peer = _FakeServerPeer(uri, autoAuth: true)..listen();
+            return peer.clientChannel;
+          },
+        );
+        final store = _MemoryPairingStore(testConfig);
+
+        final container = ProviderContainer(
+          overrides: [
+            pairingStoreProvider.overrideWithValue(store),
+            pairingConfigProvider.overrideWith(
+              () => _FixedTestPairingNotifier(testConfig),
+            ),
+            bridgeClientProvider.overrideWithValue(null),
+            bridgeSocketProvider.overrideWithValue(socket),
+          ],
+        );
+        addTearDown(() async {
+          container.dispose();
+          await socket.dispose();
+        });
+
+        container.read(connectionProvider);
+        await container.read(connectionProvider.notifier).disconnect();
+        await Future<void>.delayed(Duration.zero);
+
+        expect(channelAttempts, 0);
+        expect(
+          container.read(connectionProvider).phase,
+          ConnectionPhase.disconnected,
+        );
+      },
+    );
+
+    test(
+      'epoch persistence does not overwrite unpair() clear() when load() resolves after unpair',
+      () async {
+        const initialConfig = PairingConfig(
+          host: '192.168.1.50',
+          port: 8787,
+          token: 'super-secret-token',
+          lastEpoch: 'ep-1',
+        );
+        final store = _DelayedLoadPairingStore(initialConfig);
+        final peers = <_FakeServerPeer>[];
+
+        final socket = BridgeSocket(
+          config: initialConfig,
+          channelFactory: (uri, pingInterval) {
+            final peer = _FakeServerPeer(
+              uri,
+              autoAuth: true,
+              authEpoch: 'ep-2',
+            )..listen();
+            peers.add(peer);
+            return peer.clientChannel;
+          },
+        );
+
+        final container = ProviderContainer(
+          overrides: [
+            pairingStoreProvider.overrideWithValue(store),
+            bridgeClientProvider.overrideWithValue(null),
+            bridgeSocketProvider.overrideWith((ref) {
+              final config = ref.watch(pairingConfigProvider).value;
+              if (config == null) {
+                return null;
+              }
+              return socket;
+            }),
+          ],
+        );
+        addTearDown(() async {
+          container.dispose();
+          await socket.dispose();
+          for (final p in peers) {
+            await p.close();
+          }
+        });
+
+        await container.read(pairingConfigProvider.future);
+        store.loadGate = Completer<void>();
+
+        container.read(connectionProvider);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        // While _persistLastEpoch is awaiting store.load(), unpair() clears store.
+        await container.read(pairingConfigProvider.notifier).unpair();
+        expect(store._stored, isNull);
+
+        store.loadGate!.complete();
+        await Future<void>.delayed(Duration.zero);
+
+        expect(store._stored, isNull);
+        expect(store.saveCount, 0);
+      },
+    );
   });
 }
 
@@ -982,5 +1149,21 @@ class _ControlledTimer implements Timer {
     _active = false;
     _tick += 1;
     _callback();
+  }
+}
+
+class _DelayedLoadPairingStore extends _MemoryPairingStore {
+  _DelayedLoadPairingStore([super.stored]);
+
+  Completer<void>? loadGate;
+
+  @override
+  Future<PairingConfig?> load() async {
+    final snapshot = _stored;
+    final gate = loadGate;
+    if (gate != null && !gate.isCompleted) {
+      await gate.future;
+    }
+    return snapshot;
   }
 }
