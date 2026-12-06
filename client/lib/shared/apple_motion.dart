@@ -4,6 +4,8 @@ import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
 
+import 'apple_theme.dart';
+
 /// Designer-friendly spring parameters matching Apple's *Designing Fluid
 /// Interfaces* (`dampingRatio` + `response` in seconds).
 abstract final class AppleSprings {
@@ -184,6 +186,7 @@ class AppleGlassBar extends StatelessWidget {
     final Color catchlightColor;
     final Color? contrastBorderColor;
 
+    final double borderWidth = highContrast ? 1.0 : 0.5;
     if (highContrast) {
       backgroundColor =
           isDark ? const Color(0xFF141416) : const Color(0xFFFFFFFF);
@@ -192,24 +195,24 @@ class AppleGlassBar extends StatelessWidget {
       contrastBorderColor = catchlightColor;
     } else {
       backgroundColor = isDark
-          ? const Color(0xFF1C1C1E).withValues(alpha: 0.78)
+          ? AppleDarkColors.secondarySystemBackground.withValues(alpha: 0.82)
           : const Color(0xFFF9F9FB).withValues(alpha: 0.76);
       catchlightColor = isDark
-          ? Colors.white.withValues(alpha: 0.14)
+          ? AppleDarkColors.separator
           : Colors.white.withValues(alpha: 0.65);
       contrastBorderColor = isDark
-          ? Colors.white.withValues(alpha: 0.08)
+          ? AppleDarkColors.separator
           : Colors.black.withValues(alpha: 0.06);
     }
 
     final border = Border(
       top: catchlightTop
-          ? BorderSide(color: catchlightColor, width: 1.0)
+          ? BorderSide(color: catchlightColor, width: borderWidth)
           : BorderSide.none,
       bottom: catchlightBottom
           ? BorderSide(
               color: contrastBorderColor,
-              width: 1.0,
+              width: borderWidth,
             )
           : BorderSide.none,
     );
