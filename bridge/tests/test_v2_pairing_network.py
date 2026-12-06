@@ -1,17 +1,27 @@
 from __future__ import annotations
 
 import json
+import re
+import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 import pytest
+import uvicorn
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+from bridge import main as bridge_main
 from bridge.app import _client_ip_from_connection, create_app
 from bridge.auth import DeviceTokenStore, PairingCodeStore
 from bridge.config import BridgeConfig
+from bridge.main import (
+    detect_tailscale_magicdns,
+    ensure_tailscale_tls_certs,
+    resolve_bind_host,
+)
 from bridge.models import PendingPermission
 from bridge.registry import SessionRegistry
 from bridge.ring_buffer import EventRingBuffer
@@ -675,3 +685,357 @@ def test_revoked_ws_rejects_buffered_command_frames(tmp_path: Path) -> None:
         if ev.get("event") == "permission_decision"
     ]
     assert perm_events == []
+
+
+def test_detect_tailscale_magicdns_parses_and_handles_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+
+    def _ok_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=0,
+            stdout=json.dumps({"Self": {"DNSName": "dev-box.tail1234.ts.net."}}),
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", _ok_run)
+    assert detect_tailscale_magicdns() == "dev-box.tail1234.ts.net"
+    assert calls == [["tailscale", "status", "--json"]]
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kwargs: subprocess.CompletedProcess(
+            args=cmd, returncode=1, stdout="", stderr="not logged in"
+        ),
+    )
+    assert detect_tailscale_magicdns() is None
+
+    def _missing_binary(*_args: Any, **_kwargs: Any) -> Any:
+        raise FileNotFoundError("tailscale not installed")
+
+    monkeypatch.setattr(subprocess, "run", _missing_binary)
+    assert detect_tailscale_magicdns() is None
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kwargs: subprocess.CompletedProcess(
+            args=cmd, returncode=0, stdout="{bad-json", stderr=""
+        ),
+    )
+    assert detect_tailscale_magicdns() is None
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kwargs: subprocess.CompletedProcess(
+            args=cmd, returncode=0, stdout=json.dumps({"Self": {}}), stderr=""
+        ),
+    )
+    assert detect_tailscale_magicdns() is None
+
+
+@pytest.mark.parametrize(
+    ("bind_mode", "host", "lan_ip", "tailscale_ip", "want"),
+    [
+        ("auto", "0.0.0.0", "192.168.1.10", "100.64.0.5", "0.0.0.0"),
+        ("auto", "192.168.1.99", "192.168.1.10", "100.64.0.5", "192.168.1.99"),
+        ("tailscale", "0.0.0.0", "192.168.1.10", "100.64.0.5", "100.64.0.5"),
+        ("tailscale", "0.0.0.0", "192.168.1.10", None, "127.0.0.1"),
+        ("loopback", "0.0.0.0", "192.168.1.10", "100.64.0.5", "127.0.0.1"),
+        ("lan", "0.0.0.0", "192.168.1.10", "100.64.0.5", "192.168.1.10"),
+    ],
+)
+def test_resolve_bind_host_modes(
+    tmp_path: Path,
+    bind_mode: str,
+    host: str,
+    lan_ip: str,
+    tailscale_ip: str | None,
+    want: str,
+) -> None:
+    cfg = BridgeConfig(
+        bind_mode=bind_mode,  # type: ignore[arg-type]
+        host=host,
+        token_file=tmp_path / ".bridge_token",
+    )
+    assert resolve_bind_host(cfg, lan_ip, tailscale_ip) == want
+
+
+def test_ensure_tailscale_tls_certs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cert_dir = tmp_path / ".certs"
+    recorded_cmds: list[list[str]] = []
+
+    def _cert_ok(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(cmd)
+        cert_path = Path(cmd[cmd.index("--cert-file") + 1])
+        key_path = Path(cmd[cmd.index("--key-file") + 1])
+        cert_path.write_text("CERT-PEM", encoding="utf-8")
+        key_path.write_text("KEY-PEM", encoding="utf-8")
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _cert_ok)
+    result = ensure_tailscale_tls_certs("pc.tail.ts.net.", cert_dir)
+    assert result == (cert_dir / "pc.tail.ts.net.crt", cert_dir / "pc.tail.ts.net.key")
+    assert result[0].is_file() and result[1].is_file()
+    assert recorded_cmds == [
+        [
+            "tailscale",
+            "cert",
+            "--cert-file",
+            str(cert_dir / "pc.tail.ts.net.crt"),
+            "--key-file",
+            str(cert_dir / "pc.tail.ts.net.key"),
+            "pc.tail.ts.net",
+        ]
+    ]
+
+    empty_dir = tmp_path / ".empty_certs"
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kwargs: subprocess.CompletedProcess(
+            args=cmd, returncode=1, stdout="", stderr="cert denied"
+        ),
+    )
+    assert ensure_tailscale_tls_certs("pc.tail.ts.net", empty_dir) is None
+
+    def _raise_missing(*_args: Any, **_kwargs: Any) -> Any:
+        raise FileNotFoundError("no tailscale")
+
+    monkeypatch.setattr(subprocess, "run", _raise_missing)
+    assert ensure_tailscale_tls_certs("pc.tail.ts.net", empty_dir) is None
+    assert ensure_tailscale_tls_certs("../evil", empty_dir) is None
+
+    # Pre-existing cached certs are returned if tailscale cert renewal fails offline
+    cached_dir = tmp_path / ".cached_certs"
+    cached_dir.mkdir(parents=True, exist_ok=True)
+    cached_crt = cached_dir / "pc.tail.ts.net.crt"
+    cached_key = cached_dir / "pc.tail.ts.net.key"
+    cached_crt.write_text("CACHED-CERT", encoding="utf-8")
+    cached_key.write_text("CACHED-KEY", encoding="utf-8")
+    assert ensure_tailscale_tls_certs("pc.tail.ts.net", cached_dir) == (cached_crt, cached_key)
+
+    # Half-configured manual SSL cert/key fails loudly instead of silently serving HTTP
+    with pytest.raises(ValueError, match="ARC_SSL_CERTFILE"):
+        bridge_main.resolve_tls_certs(
+            BridgeConfig(token_file=tmp_path / ".bridge_token", ssl_certfile=cached_crt),
+            None,
+        )
+
+
+def test_print_pairing_banner_v2_tls_and_public_host(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cert_file = tmp_path / "server.crt"
+    key_file = tmp_path / "server.key"
+    cert_file.write_text("CERT", encoding="utf-8")
+    key_file.write_text("KEY", encoding="utf-8")
+
+    cfg_tls = BridgeConfig(
+        token_file=tmp_path / ".bridge_token",
+        port=8787,
+        ssl_certfile=cert_file,
+        ssl_keyfile=key_file,
+    )
+    expires = datetime(2026, 12, 6, 13, 0, 0, tzinfo=UTC)
+    bridge_main.print_pairing_banner(
+        cfg_tls,
+        "master-tok",
+        "192.168.1.40",
+        "100.64.0.10",
+        pairing_code="code-tls-1",
+        pairing_expires_at=expires,
+        magicdns_host="workstation.tail.ts.net",
+    )
+    out_tls = capsys.readouterr().out
+    uris_tls = re.findall(r"antigravity-rc://pair\?\S+", out_tls)
+    assert len(uris_tls) == 2
+    qs0 = parse_qs(urlparse(uris_tls[0]).query)
+    qs1 = parse_qs(urlparse(uris_tls[1]).query)
+    assert qs0["v"] == ["2"] and qs0["host"] == ["192.168.1.40"] and qs0["tls"] == ["1"]
+    assert qs0["code"] == ["code-tls-1"]
+    assert qs1["v"] == ["2"] and qs1["host"] == ["workstation.tail.ts.net"] and qs1["tls"] == ["1"]
+    assert qs1["code"] == ["code-tls-1"]
+
+    cfg_tunnel = BridgeConfig(
+        token_file=tmp_path / ".bridge_token",
+        bind_mode="loopback",
+        port=8787,
+        public_host="bridge.example.com",
+        public_port=443,
+    )
+    bridge_main.print_pairing_banner(
+        cfg_tunnel,
+        "master-tok",
+        "192.168.1.40",
+        "100.64.0.10",
+        pairing_code="code-pub-1",
+        pairing_expires_at=expires,
+        listen_host="127.0.0.1",
+    )
+    out_tunnel = capsys.readouterr().out
+    uris_tunnel = re.findall(r"antigravity-rc://pair\?\S+", out_tunnel)
+    assert len(uris_tunnel) == 1
+    qs_pub = parse_qs(urlparse(uris_tunnel[0]).query)
+    assert qs_pub["v"] == ["2"]
+    assert qs_pub["host"] == ["bridge.example.com"]
+    assert qs_pub["port"] == ["443"]
+    assert qs_pub["tls"] == ["1"]
+    assert qs_pub["code"] == ["code-pub-1"]
+
+
+def test_main_shares_pairing_code_store_uvicorn_ssl_and_v1_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("ARC_TOKEN_FILE", str(tmp_path / ".bridge_token"))
+    monkeypatch.setenv("ARC_DEVICES_FILE", str(tmp_path / ".bridge_devices.json"))
+    monkeypatch.setenv("ARC_AUDIT_LOG_FILE", str(tmp_path / ".bridge_audit.jsonl"))
+    monkeypatch.setenv("ARC_BIND_MODE", "tailscale")
+    monkeypatch.setenv("ARC_TAILSCALE_CERT_AUTO", "true")
+    monkeypatch.setenv("ARC_PORT", "9443")
+    monkeypatch.delenv("ARC_QR_V1", raising=False)
+
+    monkeypatch.setattr(bridge_main, "detect_host_ips", lambda: ("192.168.1.50", "100.77.88.99"))
+
+    def _fake_subprocess_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[:3] == ["tailscale", "status", "--json"]:
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=0,
+                stdout=json.dumps({"Self": {"DNSName": "my-pc.tail99.ts.net."}}),
+                stderr="",
+            )
+        if cmd[:2] == ["tailscale", "cert"]:
+            cert_path = Path(cmd[cmd.index("--cert-file") + 1])
+            key_path = Path(cmd[cmd.index("--key-file") + 1])
+            cert_path.write_text("TS-CERT", encoding="utf-8")
+            key_path.write_text("TS-KEY", encoding="utf-8")
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(subprocess, "run", _fake_subprocess_run)
+
+    captured: dict[str, Any] = {}
+
+    def _fake_uvicorn_run(app: Any, **kwargs: Any) -> None:
+        captured["app"] = app
+        captured["kwargs"] = kwargs
+
+    monkeypatch.setattr(uvicorn, "run", _fake_uvicorn_run)
+
+    bridge_main.main()
+    out = capsys.readouterr().out
+
+    expected_cert = tmp_path / ".certs" / "my-pc.tail99.ts.net.crt"
+    expected_key = tmp_path / ".certs" / "my-pc.tail99.ts.net.key"
+    assert captured["kwargs"] == {
+        "host": "100.77.88.99",
+        "port": 9443,
+        "ssl_certfile": str(expected_cert),
+        "ssl_keyfile": str(expected_key),
+    }
+
+    uris = re.findall(r"antigravity-rc://pair\?\S+", out)
+    assert len(uris) == 1
+    qs = parse_qs(urlparse(uris[0]).query)
+    assert qs["v"] == ["2"]
+    assert qs["host"] == ["my-pc.tail99.ts.net"]
+    assert qs["port"] == ["9443"]
+    assert qs["tls"] == ["1"]
+    assert "exp" in qs
+    startup_code = qs["code"][0]
+
+    # Shared PairingCodeStore in create_app allows immediate POST /v1/pair exchange
+    with TestClient(captured["app"]) as client:
+        pair_resp = client.post(
+            "/v1/pair",
+            json={"code": startup_code, "device_name": "Startup iPad", "platform": "ipados"},
+        )
+        assert pair_resp.status_code == 200
+        assert pair_resp.json()["device_id"].startswith("dev_")
+        assert (
+            client.post(
+                "/v1/pair",
+                json={"code": startup_code, "device_name": "Replay", "platform": "ipados"},
+            ).status_code
+            == 401
+        )
+
+    # Legacy ARC_QR_V1=1 prints static token URI
+    monkeypatch.setenv("ARC_QR_V1", "1")
+    bridge_main.main()
+    out_v1 = capsys.readouterr().out
+    uris_v1 = re.findall(r"antigravity-rc://pair\?\S+", out_v1)
+    assert len(uris_v1) == 1
+    qs_v1 = parse_qs(urlparse(uris_v1[0]).query)
+    assert "v" not in qs_v1
+    assert "code" not in qs_v1
+    assert "token" in qs_v1
+    assert qs_v1["tls"] == ["1"]
+
+
+def test_ws_heartbeat_ping_pong_timeout_and_stripped_token(tmp_path: Path) -> None:
+    allowed_dir = tmp_path / "allowed"
+    allowed_dir.mkdir(parents=True, exist_ok=True)
+    master_token = "master-secret-token-256bit"
+    config = BridgeConfig(
+        allowed_workspaces=[allowed_dir],
+        token_file=tmp_path / ".bridge_token",
+        devices_file=tmp_path / ".bridge_devices.json",
+        audit_log_file=tmp_path / ".bridge_audit.jsonl",
+        ws_ping_interval_s=0.05,
+        ws_pong_timeout_s=0.18,
+    )
+    ws_hub = WsHub()
+    codes = PairingCodeStore()
+    devices = DeviceTokenStore(config.devices_file)
+    app = create_app(
+        config,
+        token=master_token,
+        registry=SessionRegistry(),
+        ring_buffer=EventRingBuffer(max_events=50),
+        ws_hub=ws_hub,
+        supervisor=_StubSupervisor(),
+        desktop_hub=_StubDesktopHub(),
+        pairing_codes=codes,
+        device_store=devices,
+    )
+
+    code, _ = codes.issue(ttl_s=300)
+    with TestClient(app) as client:
+        paired = client.post(
+            "/v1/pair",
+            json={"code": code, "device_name": "Heartbeat iPad", "platform": "ipados"},
+        ).json()
+        dev_id = paired["device_id"]
+        dev_token = paired["token"]
+
+        # Padded device token passes first-frame auth AND _is_ws_subject_active check
+        with client.websocket_connect("/v1/ws") as ws:
+            ws.send_json({"v": 1, "type": "auth", "token": f"  {dev_token}  "})
+            ack = ws.receive_json()
+            assert ack["type"] == "auth_ok"
+            assert ack["device_id"] == dev_id
+
+            # Answer 4 server pings with pong (>200ms total > 180ms timeout) to keep WS alive
+            for _ in range(4):
+                ping_msg = ws.receive_json()
+                assert ping_msg == {"v": 1, "type": "ping"}
+                ws.send_json({"v": 1, "type": "pong"})
+
+            # Stop answering pings: server closes silent connection with 1001 after pong timeout
+            with pytest.raises(WebSocketDisconnect) as exc_info:
+                while True:
+                    msg = ws.receive_json()
+                    assert msg == {"v": 1, "type": "ping"}
+            assert exc_info.value.code == 1001
+
+    assert ws_hub.client_count == 0

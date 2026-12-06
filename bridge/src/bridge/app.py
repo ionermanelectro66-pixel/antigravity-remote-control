@@ -654,7 +654,8 @@ def create_app(
                 await ws.close(code=status.WS_1008_POLICY_VIOLATION)
             return
 
-        auth_subject = verify_request_token(auth_msg.token) if auth_msg.v == 1 else None
+        normalized_auth_token = auth_msg.token.strip()
+        auth_subject = verify_request_token(normalized_auth_token) if auth_msg.v == 1 else None
         if auth_subject is None:
             limiter.record_failure(client_ip)
             with contextlib.suppress(Exception):
@@ -664,23 +665,42 @@ def create_app(
         def _is_ws_subject_active() -> bool:
             if auth_subject == "master":
                 return True
-            return devices.verify_device_token(auth_msg.token) == auth_subject
+            return devices.verify_device_token(normalized_auth_token) == auth_subject
 
         hub.register(ws)
         active_device_sockets.setdefault(auth_subject, set()).add(ws)
+        heartbeat_task: asyncio.Task[None] | None = None
+        receive_task: asyncio.Task[str] | None = None
         try:
             auth_ok = WsAuthOkMessage(
                 epoch=epoch,
                 device_id=None if auth_subject == "master" else auth_subject,
             )
-            await ws.send_json(auth_ok.model_dump(mode="json", exclude_none=True))
+            if not await hub.send_json(ws, auth_ok.model_dump(mode="json", exclude_none=True)):
+                return
+            heartbeat_task = asyncio.create_task(
+                hub.run_heartbeat(
+                    ws,
+                    ping_interval_s=cfg.ws_ping_interval_s,
+                    pong_timeout_s=cfg.ws_pong_timeout_s,
+                )
+            )
 
             while True:
                 if not _is_ws_subject_active():
                     with contextlib.suppress(Exception):
                         await ws.close(code=status.WS_1008_POLICY_VIOLATION)
                     break
-                raw_msg = await ws.receive_text()
+                receive_task = asyncio.create_task(ws.receive_text())
+                done, _ = await asyncio.wait(
+                    {receive_task, heartbeat_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if heartbeat_task in done:
+                    break
+                raw_msg = await receive_task
+                receive_task = None
+                hub.mark_seen(ws)
                 if not _is_ws_subject_active():
                     with contextlib.suppress(Exception):
                         await ws.close(code=status.WS_1008_POLICY_VIOLATION)
@@ -691,6 +711,8 @@ def create_app(
                         raise ValueError("WebSocket message must be a JSON object.")
                     msg_type = payload.get("type")
 
+                    if msg_type == "pong":
+                        continue
                     if msg_type == "subscribe":
                         sub_msg = WsSubscribeMessage.model_validate(payload)
                         await hub.subscribe(ws, sub_msg.session_id, sub_msg.last_seq, buf, reg)
@@ -714,10 +736,24 @@ def create_app(
                             "retryable": False,
                         },
                     )
-                    await ws.send_json(err_env.model_dump(mode="json"))
+                    await hub.send_json(ws, err_env.model_dump(mode="json"))
         except WebSocketDisconnect:
             pass
         finally:
+            if receive_task is not None:
+                if not receive_task.done():
+                    receive_task.cancel()
+                with contextlib.suppress(
+                    asyncio.CancelledError,
+                    WebSocketDisconnect,
+                    Exception,
+                ):
+                    await receive_task
+            if heartbeat_task is not None:
+                if not heartbeat_task.done():
+                    heartbeat_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await heartbeat_task
             sockets = active_device_sockets.get(auth_subject)
             if sockets is not None:
                 sockets.discard(ws)
@@ -831,6 +867,6 @@ def create_app(
             type="error",
             data={"code": code, "message": message, "retryable": retryable},
         )
-        await ws.send_json(env.model_dump(mode="json"))
+        await hub.send_json(ws, env.model_dump(mode="json"))
 
     return app
