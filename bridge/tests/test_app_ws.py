@@ -718,3 +718,50 @@ def test_main_ip_detection_and_pairing_banner(
     assert "antigravity-rc://pair?host=192.168.1.42&port=8787&token=tok-xyz" in out
     assert "antigravity-rc://pair?host=100.88.12.34&port=8787&token=tok-xyz" in out
 
+
+def test_desktop_sync_parses_real_conversation_service_shape(tmp_path: Path) -> None:
+    config, registry, ring_buffer, ws_hub, supervisor, desktop_hub, token = _make_test_env(tmp_path)
+    desktop_hub.conversations = [
+        {
+            "id": "conv-real-1",
+            "annotations": {"title": "Automated Apple Design Project Execution"},
+            "metadata": {"createTime": "2026-12-05T17:40:23.976483300Z"},
+            "state": {
+                "summary": "Fallback summary",
+                "runState": "RUN_STATE_RUNNING",
+                "updateTime": "2026-12-06T02:41:54.135555400Z",
+            },
+        },
+        {
+            "id": "conv-real-2",
+            "state": {
+                "summary": "Line one\nLine two summary",
+                "runState": "RUN_STATE_WAITING_FOR_USER",
+            },
+        },
+    ]
+
+    app = create_app(
+        config,
+        token=token,
+        registry=registry,
+        ring_buffer=ring_buffer,
+        ws_hub=ws_hub,
+        supervisor=supervisor,
+        desktop_hub=desktop_hub,
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+
+    with TestClient(app) as client:
+        sync_resp = client.post("/v1/sessions/desktop/sync", headers=headers)
+        assert sync_resp.status_code == 200
+        assert sync_resp.json()["synced"] == 2
+
+        sessions_json = client.get("/v1/sessions", headers=headers).json()["items"]
+        items = {s["session_id"]: s for s in sessions_json}
+        assert items["desktop:conv-real-1"]["title"] == "Automated Apple Design Project Execution"
+        assert items["desktop:conv-real-1"]["state"] == "running"
+        assert items["desktop:conv-real-2"]["title"] == "Line one Line two summary"
+        assert items["desktop:conv-real-2"]["state"] == "awaiting_permission"
+
+

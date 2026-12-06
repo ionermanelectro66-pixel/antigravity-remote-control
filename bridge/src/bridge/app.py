@@ -6,6 +6,7 @@ import json
 import shutil
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Response, WebSocket, status
@@ -53,18 +54,33 @@ from bridge.ws_hub import WsHub
 def _map_desktop_state(raw_state: Any) -> SessionState:
     if raw_state is None:
         return "idle"
-    value = str(raw_state).lower()
+    value = str(raw_state).strip().lower()
+    if value.startswith("run_state_"):
+        value = value[len("run_state_") :]
     if value in {"running", "active", "in_progress", "streaming"}:
         return "running"
     if value in {"ready"}:
         return "ready"
-    if value in {"awaiting_permission"}:
+    if value in {"awaiting_permission", "waiting_for_user", "waiting"}:
         return "awaiting_permission"
     if value in {"error", "failed"}:
         return "error"
     if value in {"closed", "archived"}:
         return "closed"
     return "idle"
+
+
+def _parse_optional_timestamp(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    normalized = raw.strip()
+    if normalized.endswith("Z"):
+        normalized = f"{normalized[:-1]}+00:00"
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
 async def _sync_desktop_conversations(
@@ -83,10 +99,36 @@ async def _sync_desktop_conversations(
             continue
 
         synced += 1
-        title = str(conv.get("title") or conv.get("summary") or native_id)
-        raw_cwd = conv.get("cwd") or conv.get("workspacePath") or conv.get("projectPath")
+        annotations = conv.get("annotations") if isinstance(conv.get("annotations"), dict) else {}
+        state_obj = conv.get("state") if isinstance(conv.get("state"), dict) else {}
+        metadata_obj = conv.get("metadata") if isinstance(conv.get("metadata"), dict) else {}
+
+        raw_title = (
+            conv.get("title")
+            or annotations.get("title")
+            or state_obj.get("summary")
+            or conv.get("summary")
+            or native_id
+        )
+        title = " ".join(str(raw_title).split())[:120] or native_id
+
+        raw_cwd = (
+            conv.get("cwd")
+            or conv.get("workspacePath")
+            or conv.get("projectPath")
+            or metadata_obj.get("workspacePath")
+        )
         cwd = str(raw_cwd) if isinstance(raw_cwd, str) and raw_cwd else None
-        state = _map_desktop_state(conv.get("status") or conv.get("state"))
+
+        raw_run_state = (
+            conv.get("status")
+            or state_obj.get("runState")
+            or (conv.get("state") if not isinstance(conv.get("state"), dict) else None)
+        )
+        state = _map_desktop_state(raw_run_state)
+        updated_at = _parse_optional_timestamp(
+            state_obj.get("updateTime") or metadata_obj.get("createTime")
+        )
 
         session_id = registry.make_session_id("desktop", native_id)
         existing = registry.get_session(session_id)
@@ -101,6 +143,7 @@ async def _sync_desktop_conversations(
                 state=state,
                 title=title,
                 cwd=cwd,
+                updated_at=updated_at,
             )
             changed = True
 
