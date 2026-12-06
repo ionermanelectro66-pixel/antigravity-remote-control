@@ -6,6 +6,8 @@ bridge/.venv/
 .ruff_cache/
 *.egg-info/
 bridge/.bridge_token
+bridge/.bridge_devices.json
+bridge/.bridge_audit.jsonl
 
 # Flutter / Dart
 client/.dart_tool/

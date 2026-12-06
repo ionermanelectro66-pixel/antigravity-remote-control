@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -24,3 +25,15 @@ class BridgeConfig(BaseSettings):
     acp_request_timeout_s: float = 60.0
     permission_timeout_s: float = 300.0
     agy_binary: str = "agy"
+
+    bind_mode: Literal["auto", "tailscale", "loopback", "lan"] = "auto"
+    ssl_certfile: Path | None = None
+    ssl_keyfile: Path | None = None
+    tailscale_cert_auto: bool = False
+    public_host: str | None = None
+    public_port: int = 443
+    pairing_code_ttl_s: int = 300
+    devices_file: Path = Path(r"D:\antigravity remote control\bridge\.bridge_devices.json")
+    audit_log_file: Path = Path(r"D:\antigravity remote control\bridge\.bridge_audit.jsonl")
+    ws_ping_interval_s: float = 20.0
+    ws_pong_timeout_s: float = 60.0
